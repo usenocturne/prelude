@@ -116,6 +116,16 @@ On iOS 26.4 and later, you can AirPlay video from your iPhone to Prelude. Start 
 
 Only unprotected video plays. Content protected with FairPlay DRM, which includes most shows and films in the Apple TV app, can't be decoded on the Car Thing. 
 
+### Collecting logs
+
+If something goes wrong, logs help us figure out why. The log scripts need `adb`, which comes with Android Platform Tools. There are many guides online on how to install Platform Tools.
+
+1. Download or clone this repository so you have the [`scripts`](scripts) folder.
+2. Hold the back button while connecting the Car Thing to your computer.
+3. From the repository folder, run the script for your system:
+   - **Windows** (PowerShell): `powershell -ExecutionPolicy Bypass -File .\scripts\collect-logs.ps1`
+   - **macOS / Linux**: `./scripts/collect-logs.sh`
+4. Send us the `prelude-logs-<date>.txt` file it saves in the current folder.
 
 ### Uninstall
 
