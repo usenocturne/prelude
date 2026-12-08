@@ -7,7 +7,7 @@ mod proto;
 mod session;
 mod tls;
 
-pub use constants::{channel, message};
+pub use constants::{VideoCodec, channel, message};
 pub use error::{Error, Result};
 pub use frame::{FrameDecoder, PhysicalFrame};
 pub use proto::{
@@ -16,6 +16,6 @@ pub use proto::{
 };
 pub use session::{
     AudioChannel, Button, CancellationToken, Command, DisconnectReason, Event, LINK_SAMPLES,
-    LinkWindow, MediaKey, Session, SessionConfig, SessionState, SessionTrace, TouchAction,
-    TouchPointer,
+    LinkWindow, MediaKey, PhoneIdentity, Session, SessionConfig, SessionState, SessionTrace,
+    TouchAction, TouchPointer, VideoCodecChooser,
 };

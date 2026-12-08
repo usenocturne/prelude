@@ -16,8 +16,8 @@ use crate::{
         FLAG_ENCRYPTED, FLAG_ENCRYPTED_CONTROL, FLAG_ENCRYPTED_CONTROL_BASE, FLAG_ENCRYPTED_SIGNAL,
         FLAG_ENCRYPTED_SPECIFIC_BASE, FLAG_PLAINTEXT, FRAME_TYPE_BULK, FRAME_TYPE_FIRST,
         FRAME_TYPE_LAST, FRAME_TYPE_MASK, FRAME_TYPE_MIDDLE, MAX_MIC_BACKLOG, MAX_MIC_PCM,
-        MAX_REASSEMBLED_PAYLOAD, MAX_TOUCH_POINTERS, MEDIA_CODEC_H264_BASELINE, MEDIA_CODEC_PCM,
-        STATUS_OK, VERSION_MAJOR, VERSION_MINOR, channel, message,
+        MAX_REASSEMBLED_PAYLOAD, MAX_TOUCH_POINTERS, MEDIA_CODEC_PCM, STATUS_OK, VERSION_MAJOR,
+        VERSION_MINOR, VideoCodec, channel, message,
     },
     frame::{
         FrameDecoder, MessageAssembler, PhysicalFrame, encode_encrypted_frame, encode_plain_frame,
@@ -46,6 +46,44 @@ const READ_BUFFER_LIMIT: usize = 256 * 1024;
 const MAX_ACTIVE_TLS_REASSEMBLIES: usize = 16;
 const MAX_PHONE_ADDRESS_BYTES: usize = 32;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PhoneIdentity {
+    pub instance_id: Option<String>,
+    pub device_name: Option<String>,
+    pub device_brand: Option<String>,
+}
+
+type ChooseVideoCodec = dyn Fn(&PhoneIdentity) -> VideoCodec + Send + Sync;
+
+#[derive(Clone)]
+pub struct VideoCodecChooser(Arc<ChooseVideoCodec>);
+
+impl VideoCodecChooser {
+    pub fn new(choose: impl Fn(&PhoneIdentity) -> VideoCodec + Send + Sync + 'static) -> Self {
+        Self(Arc::new(choose))
+    }
+
+    pub fn fixed(codec: VideoCodec) -> Self {
+        Self::new(move |_| codec)
+    }
+
+    fn choose(&self, phone: &PhoneIdentity) -> VideoCodec {
+        (self.0)(phone)
+    }
+}
+
+impl Default for VideoCodecChooser {
+    fn default() -> Self {
+        Self::fixed(VideoCodec::H264)
+    }
+}
+
+impl std::fmt::Debug for VideoCodecChooser {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("VideoCodecChooser")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     pub head_unit_name: String,
@@ -58,6 +96,7 @@ pub struct SessionConfig {
     pub initial_night_mode: bool,
     pub audio_output: bool,
     pub bluetooth_address: Option<String>,
+    pub video_codec: VideoCodecChooser,
 }
 
 impl Default for SessionConfig {
@@ -73,6 +112,7 @@ impl Default for SessionConfig {
             initial_night_mode: false,
             audio_output: true,
             bluetooth_address: None,
+            video_codec: VideoCodecChooser::default(),
         }
     }
 }
@@ -218,6 +258,10 @@ pub enum DisconnectReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    PhoneIdentified {
+        phone: PhoneIdentity,
+        video_codec: VideoCodec,
+    },
     Connected,
     Disconnected {
         reason: DisconnectReason,
@@ -549,6 +593,7 @@ pub struct Session<T> {
     microphone_unacked: usize,
     microphone_queue: VecDeque<QueuedMicrophoneFrame>,
     night_mode: Option<bool>,
+    video_codec: VideoCodec,
     bluetooth_pairing_pending: bool,
     disconnected_emitted: bool,
     trace: SessionTrace,
@@ -595,6 +640,7 @@ impl<T: Read + Write + Send> Session<T> {
             microphone_unacked: 0,
             microphone_queue: VecDeque::new(),
             night_mode: None,
+            video_codec: VideoCodec::H264,
             bluetooth_pairing_pending: false,
             disconnected_emitted: false,
             trace: SessionTrace::default(),
@@ -604,6 +650,10 @@ impl<T: Read + Write + Send> Session<T> {
             receive_started: None,
             read_buffer,
         })
+    }
+
+    pub const fn video_codec(&self) -> VideoCodec {
+        self.video_codec
     }
 
     pub fn take_link_window(&mut self) -> LinkWindow {
@@ -1192,6 +1242,15 @@ impl<T: Read + Write + Send> Session<T> {
                 let request: ServiceDiscoveryRequest =
                     decode("service discovery request", payload)?;
                 validate_remote_identity_lengths(&request)?;
+                let phone = PhoneIdentity {
+                    instance_id: request
+                        .phone_info
+                        .and_then(|info| info.instance_id)
+                        .filter(|id| !id.is_empty()),
+                    device_name: request.device_name.filter(|name| !name.is_empty()),
+                    device_brand: request.device_brand.filter(|brand| !brand.is_empty()),
+                };
+                self.video_codec = self.config.video_codec.choose(&phone);
                 self.send_encrypted(
                     channel::CONTROL,
                     FLAG_ENCRYPTED_SIGNAL,
@@ -1201,11 +1260,15 @@ impl<T: Read + Write + Send> Session<T> {
                         self.config.video_density_dpi,
                         self.config.audio_output,
                         self.config.bluetooth_address.as_deref(),
+                        self.video_codec,
                     )?,
                 )?;
                 self.state = SessionState::ChannelSetup;
                 self.send_ping(now)?;
-                Ok(Vec::new())
+                Ok(vec![Event::PhoneIdentified {
+                    phone,
+                    video_codec: self.video_codec,
+                }])
             }
             message::CHANNEL_OPEN_REQUEST => {
                 let request: ChannelOpenRequest = decode("channel open request", payload)?;
@@ -1371,10 +1434,11 @@ impl<T: Read + Write + Send> Session<T> {
             }
             message::AV_SETUP_REQUEST => {
                 let setup: Setup = decode("defensive control-channel AV setup", payload)?;
-                if !matches!(
-                    setup.media_codec_type,
-                    Some(MEDIA_CODEC_PCM | MEDIA_CODEC_H264_BASELINE)
-                ) {
+                let video_codec = self.video_codec.media_codec_type();
+                if !setup
+                    .media_codec_type
+                    .is_some_and(|codec| codec == MEDIA_CODEC_PCM || codec == video_codec)
+                {
                     return Err(Error::InvalidMessage(
                         "control-channel AV setup selects an unsupported codec",
                     ));
@@ -1425,10 +1489,12 @@ impl<T: Read + Write + Send> Session<T> {
         match message_id {
             message::AV_SETUP_REQUEST => {
                 let setup: Setup = decode("video setup request", payload)?;
-                if setup.media_codec_type != Some(MEDIA_CODEC_H264_BASELINE) {
-                    return Err(Error::InvalidMessage(
-                        "phone selected an unadvertised video codec",
-                    ));
+                let advertised = self.video_codec.media_codec_type();
+                if setup.media_codec_type != Some(advertised) {
+                    return Err(Error::UnadvertisedVideoCodec {
+                        advertised,
+                        selected: setup.media_codec_type,
+                    });
                 }
                 self.send_encrypted(
                     channel::VIDEO,
@@ -1457,7 +1523,7 @@ impl<T: Read + Write + Send> Session<T> {
             message::MEDIA | message::MEDIA_WITH_TIMESTAMP => {
                 let (timestamp, annex_b) = media_payload(message_id, payload)?;
                 if !is_annex_b(annex_b) {
-                    return Err(Error::InvalidMessage("video frame is not Annex-B H.264"));
+                    return Err(Error::InvalidMessage("video frame is not Annex-B"));
                 }
                 self.send_media_ack(channel::VIDEO)?;
                 Ok(vec![Event::Video {
@@ -1992,6 +2058,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::constants::{MEDIA_CODEC_H264_BASELINE, MEDIA_CODEC_H265};
 
     #[test]
     fn link_window_keeps_each_ping_until_its_samples_run_out() {
@@ -2219,7 +2286,14 @@ mod tests {
     }
 
     fn discovered_session() -> (Session<MemoryTransport>, PhoneTls, Instant) {
+        discovered_session_with(VideoCodec::H264)
+    }
+
+    fn discovered_session_with(
+        video_codec: VideoCodec,
+    ) -> (Session<MemoryTransport>, PhoneTls, Instant) {
         let (mut session, mut phone, now) = secure_session();
+        session.config.video_codec = VideoCodecChooser::fixed(video_codec);
         let request = phone.encrypted_frames(
             channel::CONTROL,
             message::SERVICE_DISCOVERY_REQUEST,
@@ -2917,6 +2991,132 @@ mod tests {
             *message_id == message::VIDEO_FOCUS_INDICATION && payload == &[0x08, 0x01]
         }));
         (session, phone, now)
+    }
+
+    fn video_setup(
+        video_codec: VideoCodec,
+        selected: i32,
+    ) -> (Result<Vec<Event>>, Session<MemoryTransport>, PhoneTls) {
+        let (mut session, mut phone, now) = discovered_session_with(video_codec);
+        let setup = phone.encrypted_frames(
+            channel::VIDEO,
+            message::AV_SETUP_REQUEST,
+            &Setup {
+                media_codec_type: Some(selected),
+            }
+            .encode_to_vec(),
+        );
+        let result = session.ingest_at(&setup, now + Duration::from_millis(2));
+        (result, session, phone)
+    }
+
+    #[test]
+    fn hevc_sessions_advertise_and_accept_only_h265() {
+        let (mut session, mut phone, _) = discovered_session_with(VideoCodec::H265);
+        let discovery = drain_hu_messages(&mut session, &mut phone)
+            .into_iter()
+            .find(|(_, message_id, _)| *message_id == message::SERVICE_DISCOVERY_RESPONSE)
+            .expect("service discovery response");
+        let discovery: crate::proto::ServiceDiscoveryResponse =
+            decode("service discovery response", &discovery.2).expect("SDR");
+        let video = discovery
+            .channels
+            .iter()
+            .find(|service| service.id == i32::from(channel::VIDEO))
+            .and_then(|service| service.media_sink_service.as_ref())
+            .expect("video sink");
+        assert_eq!(video.available_type, Some(MEDIA_CODEC_H265));
+        assert!(
+            video
+                .video_configs
+                .iter()
+                .all(|config| config.video_codec_type == Some(MEDIA_CODEC_H265))
+        );
+
+        let (result, session, _) = video_setup(VideoCodec::H265, MEDIA_CODEC_H265);
+        assert_eq!(result.expect("HEVC setup"), [Event::Connected]);
+        assert_eq!(session.state(), SessionState::Running);
+
+        let (result, _, _) = video_setup(VideoCodec::H265, MEDIA_CODEC_H264_BASELINE);
+        assert!(matches!(
+            result,
+            Err(Error::UnadvertisedVideoCodec {
+                advertised: MEDIA_CODEC_H265,
+                selected: Some(MEDIA_CODEC_H264_BASELINE),
+            })
+        ));
+    }
+
+    #[test]
+    fn the_codec_is_chosen_per_phone_from_the_discovery_identity() {
+        for (instance, expected) in [
+            ("hevc-phone", VideoCodec::H265),
+            ("other", VideoCodec::H264),
+        ] {
+            let (mut session, mut phone, now) = secure_session();
+            session.config.video_codec = VideoCodecChooser::new(|phone| {
+                if phone.instance_id.as_deref() == Some("hevc-phone") {
+                    VideoCodec::H265
+                } else {
+                    VideoCodec::H264
+                }
+            });
+            let request = phone.encrypted_frames(
+                channel::CONTROL,
+                message::SERVICE_DISCOVERY_REQUEST,
+                &ServiceDiscoveryRequest {
+                    device_name: Some("Pixel 8".to_owned()),
+                    device_brand: Some(String::new()),
+                    phone_info: Some(crate::proto::PhoneInfo {
+                        instance_id: Some(instance.to_owned()),
+                        connectivity_lifetime_id: None,
+                    }),
+                }
+                .encode_to_vec(),
+            );
+            let events = session
+                .ingest_at(&request, now + Duration::from_millis(1))
+                .expect("service discovery");
+            assert_eq!(
+                events,
+                [Event::PhoneIdentified {
+                    phone: PhoneIdentity {
+                        instance_id: Some(instance.to_owned()),
+                        device_name: Some("Pixel 8".to_owned()),
+                        device_brand: None,
+                    },
+                    video_codec: expected,
+                }]
+            );
+            assert_eq!(session.video_codec(), expected);
+            let discovery = drain_hu_messages(&mut session, &mut phone)
+                .into_iter()
+                .find(|(_, message_id, _)| *message_id == message::SERVICE_DISCOVERY_RESPONSE)
+                .expect("service discovery response");
+            let discovery: crate::proto::ServiceDiscoveryResponse =
+                decode("service discovery response", &discovery.2).expect("SDR");
+            let advertised = discovery
+                .channels
+                .iter()
+                .find(|service| service.id == i32::from(channel::VIDEO))
+                .and_then(|service| service.media_sink_service.as_ref())
+                .and_then(|sink| sink.available_type);
+            assert_eq!(advertised, Some(expected.media_codec_type()));
+        }
+    }
+
+    #[test]
+    fn h264_sessions_reject_an_unadvertised_hevc_setup() {
+        let (result, _, _) = video_setup(VideoCodec::H264, MEDIA_CODEC_H265);
+        assert!(matches!(
+            result,
+            Err(Error::UnadvertisedVideoCodec {
+                advertised: MEDIA_CODEC_H264_BASELINE,
+                selected: Some(MEDIA_CODEC_H265),
+            })
+        ));
+        let (result, _, _) = video_setup(VideoCodec::H264, MEDIA_CODEC_H264_BASELINE);
+        assert_eq!(result.expect("H.264 setup"), [Event::Connected]);
     }
 
     #[test]

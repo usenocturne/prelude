@@ -108,9 +108,33 @@ pub mod message {
 
 pub const MEDIA_CODEC_PCM: i32 = 1;
 pub const MEDIA_CODEC_H264_BASELINE: i32 = 3;
+pub const MEDIA_CODEC_H265: i32 = 7;
 pub const VIDEO_RESOLUTION_480P: i32 = 1;
 pub const VIDEO_FPS_60: i32 = 1;
 pub const VIDEO_FPS_30: i32 = 2;
 pub const AV_SETUP_OK: i32 = 2;
 pub const STATUS_OK: i32 = 0;
 pub const BLUETOOTH_PAIRING_NUMERIC_COMPARISON: i32 = 2;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    H265,
+}
+
+impl VideoCodec {
+    pub const fn media_codec_type(self) -> i32 {
+        match self {
+            Self::H264 => MEDIA_CODEC_H264_BASELINE,
+            Self::H265 => MEDIA_CODEC_H265,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::H265 => "H.265",
+        }
+    }
+}

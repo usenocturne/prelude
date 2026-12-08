@@ -3,9 +3,8 @@ use prost::Message;
 use crate::{
     Error, Result,
     constants::{
-        AV_SETUP_OK, BLUETOOTH_PAIRING_NUMERIC_COMPARISON, MAX_PROTO_PAYLOAD,
-        MEDIA_CODEC_H264_BASELINE, MEDIA_CODEC_PCM, STATUS_OK, VIDEO_FPS_30, VIDEO_FPS_60,
-        VIDEO_RESOLUTION_480P, channel,
+        AV_SETUP_OK, BLUETOOTH_PAIRING_NUMERIC_COMPARISON, MAX_PROTO_PAYLOAD, MEDIA_CODEC_PCM,
+        STATUS_OK, VIDEO_FPS_30, VIDEO_FPS_60, VIDEO_RESOLUTION_480P, VideoCodec, channel,
     },
 };
 
@@ -499,12 +498,14 @@ fn service_discovery_message(
     density_dpi: u32,
     audio_output: bool,
     bluetooth_address: Option<&str>,
+    video_codec: VideoCodec,
 ) -> ServiceDiscoveryResponse {
+    let video_codec_type = video_codec.media_codec_type();
     let video = Service {
         id: i32::from(channel::VIDEO),
         sensor_source_service: None,
         media_sink_service: Some(MediaSinkService {
-            available_type: Some(MEDIA_CODEC_H264_BASELINE),
+            available_type: Some(video_codec_type),
             audio_type: None,
             audio_configs: Vec::new(),
             video_configs: vec![
@@ -515,7 +516,7 @@ fn service_discovery_message(
                     height_margin: Some(0),
                     density: Some(density_dpi),
                     pixel_aspect_ratio_e4: Some(10_000),
-                    video_codec_type: Some(MEDIA_CODEC_H264_BASELINE),
+                    video_codec_type: Some(video_codec_type),
                     ui_config: Some(UiConfig {
                         margins: Some(empty_insets()),
                         content_insets: Some(empty_insets()),
@@ -529,7 +530,7 @@ fn service_discovery_message(
                     height_margin: Some(0),
                     density: Some(density_dpi),
                     pixel_aspect_ratio_e4: Some(10_000),
-                    video_codec_type: Some(MEDIA_CODEC_H264_BASELINE),
+                    video_codec_type: Some(video_codec_type),
                     ui_config: Some(UiConfig {
                         margins: Some(empty_insets()),
                         content_insets: Some(empty_insets()),
@@ -643,7 +644,13 @@ fn service_discovery_message(
 }
 
 pub fn service_discovery_payload(head_unit_name: &str) -> Result<Vec<u8>> {
-    service_discovery_payload_with_density(head_unit_name, DEFAULT_VIDEO_DENSITY_DPI, true, None)
+    service_discovery_payload_with_density(
+        head_unit_name,
+        DEFAULT_VIDEO_DENSITY_DPI,
+        true,
+        None,
+        VideoCodec::H264,
+    )
 }
 
 pub fn service_discovery_payload_with_density(
@@ -651,16 +658,21 @@ pub fn service_discovery_payload_with_density(
     density_dpi: u32,
     audio_output: bool,
     bluetooth_address: Option<&str>,
+    video_codec: VideoCodec,
 ) -> Result<Vec<u8>> {
     validate_head_unit_name(head_unit_name)?;
     validate_video_density(density_dpi)?;
     if let Some(address) = bluetooth_address {
         validate_bluetooth_address(address)?;
     }
-    Ok(
-        service_discovery_message(head_unit_name, density_dpi, audio_output, bluetooth_address)
-            .encode_to_vec(),
+    Ok(service_discovery_message(
+        head_unit_name,
+        density_dpi,
+        audio_output,
+        bluetooth_address,
+        video_codec,
     )
+    .encode_to_vec())
 }
 
 pub(crate) fn decode<M: Message + Default>(context: &'static str, payload: &[u8]) -> Result<M> {
@@ -780,6 +792,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+    use crate::constants::{MEDIA_CODEC_H264_BASELINE, MEDIA_CODEC_H265};
 
     #[test]
     fn service_discovery_is_fixed_to_the_supported_minimal_profile() {
@@ -905,8 +918,14 @@ mod tests {
 
     #[test]
     fn service_discovery_advertises_the_requested_video_density() {
-        let payload = service_discovery_payload_with_density("Test Head Unit", 200, true, None)
-            .expect("SDR payload");
+        let payload = service_discovery_payload_with_density(
+            "Test Head Unit",
+            200,
+            true,
+            None,
+            VideoCodec::H264,
+        )
+        .expect("SDR payload");
         let response = ServiceDiscoveryResponse::decode(payload.as_slice()).expect("SDR");
         let density = response
             .channels
@@ -925,6 +944,7 @@ mod tests {
             DEFAULT_VIDEO_DENSITY_DPI,
             false,
             None,
+            VideoCodec::H264,
         )
         .expect("SDR payload");
         let response = ServiceDiscoveryResponse::decode(payload.as_slice()).expect("SDR");
@@ -960,6 +980,7 @@ mod tests {
             DEFAULT_VIDEO_DENSITY_DPI,
             true,
             Some("30:E3:D6:03:96:1E"),
+            VideoCodec::H264,
         )
         .expect("SDR payload");
         let response = ServiceDiscoveryResponse::decode(payload.as_slice()).expect("SDR");
@@ -993,6 +1014,7 @@ mod tests {
                     DEFAULT_VIDEO_DENSITY_DPI,
                     true,
                     Some(address),
+                    VideoCodec::H264,
                 )
                 .is_err()
             );
@@ -1024,7 +1046,50 @@ mod tests {
 
     #[test]
     fn service_discovery_rejects_out_of_range_video_density() {
-        assert!(service_discovery_payload_with_density("Test Head Unit", 99, true, None).is_err());
-        assert!(service_discovery_payload_with_density("Test Head Unit", 481, true, None).is_err());
+        for density in [99, 481] {
+            assert!(
+                service_discovery_payload_with_density(
+                    "Test Head Unit",
+                    density,
+                    true,
+                    None,
+                    VideoCodec::H264,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn every_video_configuration_advertises_the_one_session_codec() {
+        for (codec, codec_type) in [
+            (VideoCodec::H264, MEDIA_CODEC_H264_BASELINE),
+            (VideoCodec::H265, MEDIA_CODEC_H265),
+        ] {
+            let payload = service_discovery_payload_with_density(
+                "Test Head Unit",
+                DEFAULT_VIDEO_DENSITY_DPI,
+                true,
+                None,
+                codec,
+            )
+            .expect("SDR payload");
+            let response = ServiceDiscoveryResponse::decode(payload.as_slice()).expect("SDR");
+            let video = response
+                .channels
+                .iter()
+                .find(|service| service.id == i32::from(channel::VIDEO))
+                .and_then(|service| service.media_sink_service.as_ref())
+                .expect("video");
+            assert_eq!(video.available_type, Some(codec_type));
+            assert_eq!(video.video_configs.len(), 2);
+            assert!(
+                video
+                    .video_configs
+                    .iter()
+                    .all(|config| config.video_codec_type == Some(codec_type))
+            );
+        }
+        assert_eq!(MEDIA_CODEC_H265, 7);
     }
 }

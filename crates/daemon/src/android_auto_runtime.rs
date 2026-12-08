@@ -27,9 +27,11 @@ use prelude_android_auto::{
 #[cfg(all(target_os = "linux", feature = "linux-media"))]
 use prelude_android_auto_protocol::{
     AudioChannel as ProtocolAudioChannel, DisconnectReason, Event, Session, SessionConfig,
+    VideoCodecChooser,
 };
 use prelude_android_auto_protocol::{
     Button as ProtocolButton, Command, MediaKey, SessionState, TouchAction, TouchPointer,
+    VideoCodec,
 };
 use prelude_control::{ImplementationStatus, ProjectionCapabilities};
 use prelude_media::{
@@ -62,6 +64,9 @@ use crate::android_auto_latency::{
     ConnectionState, LoopWindow, SecondCounts, TcpCounters, TcpRecoveryCounters,
     VideoArrivalWindow, render_list,
 };
+use crate::android_auto_video_codec::VideoCodecPolicy;
+#[cfg(all(target_os = "linux", feature = "linux-media"))]
+use crate::android_auto_video_codec::phone_key;
 #[cfg(all(target_os = "linux", feature = "linux-media"))]
 use crate::first_video::{FirstVideoAction, FirstVideoWatchdog};
 use crate::hands_free::HandsFree;
@@ -82,8 +87,8 @@ use crate::{
 const RETRY_INITIAL: Duration = Duration::from_secs(1);
 const RETRY_MAXIMUM: Duration = Duration::from_secs(15);
 const WORKER_JOIN_TIMEOUT_DETAIL: &str = "Android Auto worker did not terminate cleanly";
-const MAX_H264_ACCESS_UNIT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_H264_NAL_UNITS: usize = 4_096;
+const MAX_VIDEO_ACCESS_UNIT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_VIDEO_NAL_UNITS: usize = 4_096;
 const AUDIO_MEDIA_FORMAT: AudioFormatId = AudioFormatId::new(0x8000);
 const AUDIO_VOICE_FORMAT: AudioFormatId = AudioFormatId::new(0x10);
 const AUDIO_MEDIA_RATE: u32 = 48_000;
@@ -265,6 +270,7 @@ pub struct AndroidAutoRuntime {
     last_failure: Option<RuntimeFailure>,
     audio_status: SharedAudioStatus,
     hands_free: Option<HandsFree>,
+    video_codecs: VideoCodecPolicy,
 }
 
 impl fmt::Debug for AndroidAutoRuntime {
@@ -377,6 +383,7 @@ impl AndroidAutoRuntime {
             retry: RetrySchedule::new(),
             last_failure: None,
             hands_free: None,
+            video_codecs: VideoCodecPolicy::new(&config.state_dir),
             audio_status: Arc::new(Mutex::new(
                 if requested_route == AudioRuntimeRoute::Disabled {
                     AudioRuntimeSnapshot::disabled()
@@ -653,6 +660,7 @@ impl ProjectionRuntime for AndroidAutoRuntime {
             let audio_status = Arc::clone(&self.audio_status);
             let display = self.display.clone();
             let hands_free = self.hands_free.clone();
+            let video_codecs = self.video_codecs.clone();
             persist_last_display_platform(&self.state_dir, DisplayPlatform::AndroidAuto).map_err(
                 |error| {
                     Error::Runtime(format!(
@@ -679,6 +687,7 @@ impl ProjectionRuntime for AndroidAutoRuntime {
                         worker_setup_cancellation,
                         control_receiver,
                         hands_free,
+                        video_codecs,
                     )
                 }) {
                 Ok(handle) => handle,
@@ -884,7 +893,7 @@ fn probe_for_progress(progress: WorkerProgress) -> RuntimeProbe {
             HealthState::Starting
         },
         detail: if fully_ready {
-            "wired Android Auto control, H.264, PCM, microphone, and input are live".to_owned()
+            "wired Android Auto control, video, PCM, microphone, and input are live".to_owned()
         } else if failed {
             "Android Auto worker failed and will retry while the phone remains connected".to_owned()
         } else if control_ready {
@@ -1050,10 +1059,10 @@ fn update_audio_status(status: &SharedAudioStatus, update: impl FnOnce(&mut Audi
     }
 }
 
-#[derive(Debug, Default)]
-struct H264Adapter {
-    sps: Option<Vec<u8>>,
-    pps: Option<Vec<u8>>,
+#[derive(Debug)]
+struct VideoAdapter {
+    codec: WireVideoCodec,
+    parameter_sets: [Option<Vec<u8>>; 3],
     configuration: Option<VideoCodecConfiguration>,
     synthetic_timestamp: u64,
 }
@@ -1064,103 +1073,162 @@ struct AdaptedVideo {
     frame: Option<EncryptedVideoFrame>,
 }
 
-impl H264Adapter {
+impl VideoAdapter {
+    fn new(codec: WireVideoCodec) -> Self {
+        Self {
+            codec,
+            parameter_sets: [None, None, None],
+            configuration: None,
+            synthetic_timestamp: 0,
+        }
+    }
+
+    const fn codec_name(&self) -> &'static str {
+        match self.codec {
+            WireVideoCodec::H264 => "H.264",
+            WireVideoCodec::H265 => "H.265",
+        }
+    }
+
+    fn unit_type(&self, unit: &[u8]) -> Option<u8> {
+        match self.codec {
+            WireVideoCodec::H264 => unit.first().map(|byte| byte & 0x1f),
+            WireVideoCodec::H265 => crate::h265_hvcc::nal_type(unit),
+        }
+    }
+
+    fn parameter_set_slot(&self, unit_type: u8) -> Option<usize> {
+        match (self.codec, unit_type) {
+            (WireVideoCodec::H264, 7) | (WireVideoCodec::H265, crate::h265_hvcc::VPS) => Some(0),
+            (WireVideoCodec::H264, 8) | (WireVideoCodec::H265, crate::h265_hvcc::SPS) => Some(1),
+            (WireVideoCodec::H265, crate::h265_hvcc::PPS) => Some(2),
+            _ => None,
+        }
+    }
+
+    fn is_picture(&self, unit_type: u8) -> bool {
+        match self.codec {
+            WireVideoCodec::H264 => matches!(unit_type, 1..=5),
+            WireVideoCodec::H265 => crate::h265_hvcc::is_picture(unit_type),
+        }
+    }
+
+    fn build_configuration(&self) -> Option<std::result::Result<VideoCodecConfiguration, String>> {
+        match (self.codec, &self.parameter_sets) {
+            (WireVideoCodec::H264, [Some(sps), Some(pps), _]) => Some(h264_avcc(sps, pps)),
+            (WireVideoCodec::H265, [Some(vps), Some(sps), Some(pps)]) => {
+                Some(h265_hvcc(vps, sps, pps))
+            }
+            _ => None,
+        }
+    }
+
+    fn rewrite_h264_sps(&self, unit: &[u8]) -> Vec<u8> {
+        match crate::h264_sps::force_low_latency_sps(unit) {
+            Ok(rewritten) => {
+                if self.parameter_sets[0].as_deref() != Some(rewritten.as_slice()) {
+                    tracing::info!(
+                        original_bytes = unit.len(),
+                        rewritten_bytes = rewritten.len(),
+                        forced_max_num_reorder_frames = 0u8,
+                        forced_max_dec_frame_buffering = 1u8,
+                        original = %crate::android_auto_latency::hexadecimal(unit),
+                        rewritten = %crate::android_auto_latency::hexadecimal(&rewritten),
+                        previous = %self.parameter_sets[0]
+                            .as_deref()
+                            .map(crate::android_auto_latency::hexadecimal)
+                            .unwrap_or_default(),
+                        "rewrote Android Auto SPS for low-latency VDEC bitstream restrictions"
+                    );
+                }
+                rewritten
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "keeping original Android Auto SPS; low-latency rewrite failed"
+                );
+                unit.to_vec()
+            }
+        }
+    }
+
     fn adapt(
         &mut self,
         timestamp_ns: Option<u64>,
         annex_b: &[u8],
     ) -> std::result::Result<AdaptedVideo, String> {
         let units = annex_b_units(annex_b)?;
-        let mut rewritten_units: Vec<Vec<u8>> = Vec::with_capacity(units.len());
+        let mut rewritten_units: Vec<(Vec<u8>, u8)> = Vec::with_capacity(units.len());
         let mut parameter_sets_changed = false;
         for unit in &units {
-            let owned = match unit.first().map(|byte| byte & 0x1f) {
-                Some(7) => match crate::h264_sps::force_low_latency_sps(unit) {
-                    Ok(rewritten) => {
-                        if self.sps.as_deref() != Some(rewritten.as_slice()) {
-                            tracing::info!(
-                                original_bytes = unit.len(),
-                                rewritten_bytes = rewritten.len(),
-                                forced_max_num_reorder_frames = 0u8,
-                                forced_max_dec_frame_buffering = 1u8,
-                                original = %crate::android_auto_latency::hexadecimal(unit),
-                                rewritten = %crate::android_auto_latency::hexadecimal(&rewritten),
-                                previous = %self
-                                    .sps
-                                    .as_deref()
-                                    .map(crate::android_auto_latency::hexadecimal)
-                                    .unwrap_or_default(),
-                                "rewrote Android Auto SPS for low-latency VDEC bitstream restrictions"
-                            );
-                        }
-                        rewritten
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            "keeping original Android Auto SPS; low-latency rewrite failed"
-                        );
-                        unit.to_vec()
-                    }
-                },
-                _ => unit.to_vec(),
+            let unit_type = self.unit_type(unit).ok_or_else(|| {
+                format!(
+                    "Android Auto {} NAL unit header is invalid",
+                    self.codec_name()
+                )
+            })?;
+            let owned = if self.codec == WireVideoCodec::H264 && unit_type == 7 {
+                self.rewrite_h264_sps(unit)
+            } else {
+                unit.to_vec()
             };
-            match owned.first().map(|byte| byte & 0x1f) {
-                Some(7) if self.sps.as_deref() != Some(owned.as_slice()) => {
-                    self.sps = Some(owned.clone());
-                    parameter_sets_changed = true;
-                }
-                Some(8) if self.pps.as_deref() != Some(owned.as_slice()) => {
-                    self.pps = Some(owned.clone());
-                    parameter_sets_changed = true;
-                }
-                Some(_) | None => {}
+            if let Some(slot) = self.parameter_set_slot(unit_type)
+                && self.parameter_sets[slot].as_deref() != Some(owned.as_slice())
+            {
+                self.parameter_sets[slot] = Some(owned.clone());
+                parameter_sets_changed = true;
             }
-            rewritten_units.push(owned);
+            rewritten_units.push((owned, unit_type));
         }
 
         let configuration = if parameter_sets_changed || self.configuration.is_none() {
-            match (&self.sps, &self.pps) {
-                (Some(sps), Some(pps)) => {
-                    let configuration = h264_avcc(sps, pps)?;
+            match self.build_configuration().transpose()? {
+                Some(configuration) => {
                     tracing::info!(
-                        sps = %crate::android_auto_latency::hexadecimal(sps),
-                        pps = %crate::android_auto_latency::hexadecimal(pps),
+                        codec = self.codec_name(),
+                        parameter_sets = %self
+                            .parameter_sets
+                            .iter()
+                            .flatten()
+                            .map(|unit| crate::android_auto_latency::hexadecimal(unit))
+                            .collect::<Vec<_>>()
+                            .join(" "),
                         replaces_active_configuration = self.configuration.is_some(),
-                        "Android Auto H.264 parameter sets changed"
+                        "Android Auto video parameter sets changed"
                     );
                     self.configuration = Some(configuration.clone());
                     Some(configuration)
                 }
-                _ => None,
+                None => None,
             }
         } else {
             None
         };
 
-        let has_picture = rewritten_units.iter().any(|unit| {
-            unit.first()
-                .is_some_and(|byte| matches!(byte & 0x1f, 1..=5))
-        });
+        let has_picture = rewritten_units
+            .iter()
+            .any(|(_, unit_type)| self.is_picture(*unit_type));
         let frame = if has_picture && self.configuration.is_some() {
             let mut data = Vec::with_capacity(annex_b.len());
             let mut descriptors = Vec::with_capacity(rewritten_units.len());
-            for unit in &rewritten_units {
-                let length = u32::try_from(unit.len())
-                    .map_err(|_| "H.264 NAL unit exceeds the 32-bit AVCC bound".to_owned())?;
+            for (unit, unit_type) in &rewritten_units {
+                let length = u32::try_from(unit.len()).map_err(|_| {
+                    "video NAL unit exceeds the 32-bit length-prefix bound".to_owned()
+                })?;
                 data.extend_from_slice(&length.to_be_bytes());
                 let payload_offset = data.len();
                 data.extend_from_slice(unit);
                 descriptors.push(NalUnitDescriptor {
                     payload_offset,
                     payload_length: unit.len(),
-                    unit_type: unit[0] & 0x1f,
+                    unit_type: *unit_type,
                 });
             }
             self.synthetic_timestamp = self.synthetic_timestamp.saturating_add(1);
             Some(EncryptedVideoFrame {
                 data,
-                codec: WireVideoCodec::H264,
+                codec: self.codec,
                 nal_units: descriptors,
                 presentation_time_ns: timestamp_ns,
                 nonce_counter: self.synthetic_timestamp,
@@ -1177,8 +1245,8 @@ impl H264Adapter {
 }
 
 fn annex_b_units(bytes: &[u8]) -> std::result::Result<Vec<&[u8]>, String> {
-    if bytes.is_empty() || bytes.len() > MAX_H264_ACCESS_UNIT_BYTES {
-        return Err("H.264 Annex-B access unit is empty or oversized".to_owned());
+    if bytes.is_empty() || bytes.len() > MAX_VIDEO_ACCESS_UNIT_BYTES {
+        return Err("Annex-B video access unit is empty or oversized".to_owned());
     }
     let mut starts = Vec::new();
     let mut cursor = 0;
@@ -1193,8 +1261,8 @@ fn annex_b_units(bytes: &[u8]) -> std::result::Result<Vec<&[u8]>, String> {
         };
         if let Some(code_length) = code_length {
             starts.push((cursor, code_length));
-            if starts.len() > MAX_H264_NAL_UNITS {
-                return Err("H.264 access unit exceeds the NAL-unit count bound".to_owned());
+            if starts.len() > MAX_VIDEO_NAL_UNITS {
+                return Err("video access unit exceeds the NAL-unit count bound".to_owned());
             }
             cursor += code_length;
         } else {
@@ -1202,10 +1270,10 @@ fn annex_b_units(bytes: &[u8]) -> std::result::Result<Vec<&[u8]>, String> {
         }
     }
     let Some((first_start, _)) = starts.first().copied() else {
-        return Err("H.264 access unit has no Annex-B start code".to_owned());
+        return Err("video access unit has no Annex-B start code".to_owned());
     };
     if bytes[..first_start].iter().any(|byte| *byte != 0) {
-        return Err("H.264 access unit has non-zero data before its first start code".to_owned());
+        return Err("video access unit has non-zero data before its first start code".to_owned());
     }
 
     let mut units = Vec::with_capacity(starts.len());
@@ -1217,7 +1285,7 @@ fn annex_b_units(bytes: &[u8]) -> std::result::Result<Vec<&[u8]>, String> {
             unit = &unit[..unit.len() - 1];
         }
         if unit.is_empty() {
-            return Err("H.264 access unit contains an empty NAL unit".to_owned());
+            return Err("video access unit contains an empty NAL unit".to_owned());
         }
         units.push(unit);
     }
@@ -1242,6 +1310,18 @@ fn h264_avcc(sps: &[u8], pps: &[u8]) -> std::result::Result<VideoCodecConfigurat
     Ok(VideoCodecConfiguration {
         codec: WireVideoCodec::H264,
         codec_data,
+        nal_length_bytes: 4,
+    })
+}
+
+fn h265_hvcc(
+    vps: &[u8],
+    sps: &[u8],
+    pps: &[u8],
+) -> std::result::Result<VideoCodecConfiguration, String> {
+    Ok(VideoCodecConfiguration {
+        codec: WireVideoCodec::H265,
+        codec_data: crate::h265_hvcc::hvcc_record(vps, sps, pps)?,
         nal_length_bytes: 4,
     })
 }
@@ -1597,7 +1677,10 @@ fn android_auto_video_config() -> LinuxVideoBackendConfig {
 struct LiveMedia {
     video: Option<LinuxVideoBackend>,
     video_configuration: Option<VideoCodecConfiguration>,
-    video_adapter: H264Adapter,
+    video_adapter: VideoAdapter,
+    video_codec: VideoCodec,
+    video_failure: Option<String>,
+    first_frame_rendered: bool,
     video_telemetry: VideoSynchronizationTelemetry,
     display: Option<LinuxDisplayHandle>,
     audio: Option<LinuxAudioBackend>,
@@ -1654,9 +1737,11 @@ impl fmt::Debug for LiveMedia {
 
 #[cfg(all(target_os = "linux", feature = "linux-media"))]
 impl LiveMedia {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         config: &MediaConfig,
         audio_output: bool,
+        video_codec: VideoCodec,
         display: Option<LinuxDisplayHandle>,
         status: SharedAudioStatus,
         progress: SharedProgress,
@@ -1668,7 +1753,7 @@ impl LiveMedia {
             || config.microphone != AudioBackend::BuiltInSuperbird
         {
             return Err(
-                "Android Auto requires Amlogic H.264, USB ALSA, and built-in microphone backends"
+                "Android Auto requires Amlogic V4L2 video, USB ALSA, and built-in microphone backends"
                     .to_owned(),
             );
         }
@@ -1745,7 +1830,12 @@ impl LiveMedia {
         Ok(Self {
             video: None,
             video_configuration: None,
-            video_adapter: H264Adapter::default(),
+            video_adapter: VideoAdapter::new(crate::android_auto_video_codec::wire_codec(
+                video_codec,
+            )),
+            video_codec,
+            video_failure: None,
+            first_frame_rendered: false,
             video_telemetry,
             display,
             audio,
@@ -1828,10 +1918,16 @@ impl LiveMedia {
                 }
                 Ok(true)
             }
-            Event::Battery { .. }
+            Event::PhoneIdentified { .. }
+            | Event::Battery { .. }
             | Event::BluetoothPairing { .. }
             | Event::BluetoothAuthenticated { .. } => Ok(true),
         }
+    }
+
+    fn video_failed(&mut self, message: String) -> String {
+        self.video_failure.get_or_insert_with(|| message.clone());
+        message
     }
 
     fn handle_video<T: std::io::Read + std::io::Write + Send>(
@@ -1840,39 +1936,11 @@ impl LiveMedia {
         annex_b: &[u8],
         session: &mut Session<T>,
     ) -> std::result::Result<(), String> {
-        let arrived_at = Instant::now();
-        self.video_arrivals
-            .record(arrived_at, timestamp, annex_b.len());
-        let timestamp_ns = timestamp.map(|micros| micros.saturating_mul(1_000));
-        let adapted = self.video_adapter.adapt(timestamp_ns, annex_b)?;
-        if let Some(frame) = adapted.frame.as_ref() {
-            self.video_telemetry
-                .latency()
-                .record_arrival(frame.nonce_counter, arrived_at);
-        }
-        if let Some(configuration) = adapted.configuration {
-            if let Some(video) = self.video.as_ref() {
-                video
-                    .submit_configuration(configuration.clone())
-                    .map_err(|error| {
-                        format!("updating Android Auto H.264 configuration failed: {error}")
-                    })?;
-            } else {
-                self.video = Some(
-                    LinuxVideoBackend::start_with_display(
-                        android_auto_video_config(),
-                        configuration.clone(),
-                        self.video_telemetry.clone(),
-                        self.display.clone(),
-                    )
-                    .map_err(|error| {
-                        format!("starting Android Auto video backend failed: {error}")
-                    })?,
-                );
-            }
-            self.video_configuration = Some(configuration);
-        }
-        let Some(frame) = adapted.frame else {
+        let disposition = match self.decode_video(timestamp, annex_b) {
+            Ok(disposition) => disposition,
+            Err(error) => return Err(self.video_failed(error)),
+        };
+        let Some(disposition) = disposition else {
             if self.video_configuration.is_none() {
                 session.send(Command::RequestKeyFrame).map_err(|error| {
                     format!("requesting initial Android Auto keyframe failed: {error}")
@@ -1883,12 +1951,6 @@ impl LiveMedia {
             }
             return Ok(());
         };
-        let video = self.video.as_ref().ok_or_else(|| {
-            "Android Auto video frame arrived before a complete SPS/PPS configuration".to_owned()
-        })?;
-        let disposition = video
-            .submit_frame(frame)
-            .map_err(|error| format!("submitting Android Auto H.264 frame failed: {error}"))?;
         if matches!(
             disposition,
             VideoFrameDisposition::Queued | VideoFrameDisposition::ReplacedStaleFrame
@@ -1913,6 +1975,56 @@ impl LiveMedia {
             progress.video_frames = progress.video_frames.saturating_add(1);
         });
         Ok(())
+    }
+
+    fn decode_video(
+        &mut self,
+        timestamp: Option<u64>,
+        annex_b: &[u8],
+    ) -> std::result::Result<Option<VideoFrameDisposition>, String> {
+        let arrived_at = Instant::now();
+        self.video_arrivals
+            .record(arrived_at, timestamp, annex_b.len());
+        let timestamp_ns = timestamp.map(|micros| micros.saturating_mul(1_000));
+        let codec = self.video_codec.name();
+        let adapted = self.video_adapter.adapt(timestamp_ns, annex_b)?;
+        if let Some(frame) = adapted.frame.as_ref() {
+            self.video_telemetry
+                .latency()
+                .record_arrival(frame.nonce_counter, arrived_at);
+        }
+        if let Some(configuration) = adapted.configuration {
+            if let Some(video) = self.video.as_ref() {
+                video
+                    .submit_configuration(configuration.clone())
+                    .map_err(|error| {
+                        format!("updating Android Auto {codec} configuration failed: {error}")
+                    })?;
+            } else {
+                self.video = Some(
+                    LinuxVideoBackend::start_with_display(
+                        android_auto_video_config(),
+                        configuration.clone(),
+                        self.video_telemetry.clone(),
+                        self.display.clone(),
+                    )
+                    .map_err(|error| {
+                        format!("starting Android Auto {codec} video backend failed: {error}")
+                    })?,
+                );
+            }
+            self.video_configuration = Some(configuration);
+        }
+        let Some(frame) = adapted.frame else {
+            return Ok(None);
+        };
+        let video = self.video.as_ref().ok_or_else(|| {
+            format!("Android Auto {codec} frame arrived before its parameter sets")
+        })?;
+        video
+            .submit_frame(frame)
+            .map(Some)
+            .map_err(|error| format!("submitting Android Auto {codec} frame failed: {error}"))
     }
 
     fn handle_audio(
@@ -2159,10 +2271,10 @@ impl LiveMedia {
                 .try_error()
                 .map_err(|error| format!("polling Android Auto video errors failed: {error}"))?
             {
-                return Err(format!(
+                return Err(self.video_failed(format!(
                     "Android Auto video backend {} failed: {}",
                     error.component, error.message
-                ));
+                )));
             }
             while let Some(event) = video
                 .try_event()
@@ -2179,7 +2291,11 @@ impl LiveMedia {
                         });
                     }
                     VideoBackendEvent::FirstFrameRendered => {
-                        tracing::info!("the first Android Auto video frame is on screen");
+                        self.first_frame_rendered = true;
+                        tracing::info!(
+                            codec = self.video_codec.name(),
+                            "the first Android Auto video frame is on screen"
+                        );
                     }
                 }
             }
@@ -2521,6 +2637,7 @@ impl LiveMedia {
             rendered_frames = pipeline.rendered_frames,
             skipped_frames = pipeline.skipped_frames,
             unmatched_outputs = pipeline.unmatched_outputs,
+            codec = self.video_codec.name(),
             pipeline_restarts = pipeline.pipeline_restarts,
             decoder_flush_pictures = pipeline.flush_pictures,
             ingress_wait_avg_ms = optional_millis(pipeline.ingress_wait.average_micros()),
@@ -2893,6 +3010,7 @@ struct WorkerContext {
     presets: PresetBindings,
     wireless_peer: Option<String>,
     transport_readiness: Option<TransportReadiness>,
+    video_codecs: VideoCodecPolicy,
 }
 
 #[derive(Debug)]
@@ -2937,6 +3055,7 @@ fn run_worker(
     setup_cancellation: prelude_android_auto::CancellationToken,
     controls: Receiver<WorkerControl>,
     hands_free: Option<HandsFree>,
+    video_codecs: VideoCodecPolicy,
 ) -> std::result::Result<(), String> {
     let wireless_peer = match &transport {
         WorkerTransport::Usb(_) => None,
@@ -2974,6 +3093,7 @@ fn run_worker(
         presets: platform.presets,
         wireless_peer,
         transport_readiness,
+        video_codecs,
     };
     let result = match transport {
         WorkerTransport::Usb(candidate) => {
@@ -3236,11 +3356,27 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
         presets,
         wireless_peer,
         transport_readiness: _,
+        video_codecs,
     } = context;
     let audio_output = !config.disable_audio_output;
     if let Some(address) = &bluetooth_address {
         tracing::info!(address, "offering Bluetooth hands-free calls to the phone");
     }
+    let hevc_decoder = LinuxVideoBackend::hevc_available();
+    let chooser = video_codecs.clone();
+    let video_codec = VideoCodecChooser::new(move |phone| {
+        let key = phone_key(phone);
+        let (codec, reason) = chooser.choose(&key, hevc_decoder);
+        tracing::info!(
+            codec = codec.name(),
+            reason = reason.as_str(),
+            phone = key,
+            device_name = phone.device_name.as_deref().unwrap_or(""),
+            device_brand = phone.device_brand.as_deref().unwrap_or(""),
+            "Android Auto video codec selected"
+        );
+        codec
+    });
     let session_config = SessionConfig {
         head_unit_name: config.head_unit_name.clone(),
         video_density_dpi: config.ui_density_dpi,
@@ -3249,6 +3385,7 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
         initial_night_mode: ambient_light.night_mode(),
         audio_output,
         bluetooth_address,
+        video_codec,
         ..SessionConfig::default()
     };
     let mut session = Session::new(io, session_config)
@@ -3265,6 +3402,8 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
     let mut pending_voice_session = None;
     let mut pending_microphone = None;
     let mut first_video = None;
+    let mut hevc_failure: Option<String> = None;
+    let mut hevc_phone: Option<String> = None;
     let mut pairing_phone: Option<(String, Instant, bool)> = None;
     let session_result = (|| {
         while session.is_alive() {
@@ -3302,7 +3441,15 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
             } else {
                 session.tick(Instant::now())
             }
-            .map_err(|error| format!("polling Android Auto Protocol failed: {error}"))?;
+            .map_err(|error| {
+                if matches!(
+                    error,
+                    prelude_android_auto_protocol::Error::UnadvertisedVideoCodec { .. }
+                ) {
+                    hevc_failure = Some(format!("video setup was not accepted: {error}"));
+                }
+                format!("polling Android Auto Protocol failed: {error}")
+            })?;
             if let Some(media) = media.as_mut() {
                 media
                     .loop_window
@@ -3316,12 +3463,16 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
                     progress.protocol_events = progress.protocol_events.saturating_add(1);
                 });
                 match event {
+                    Event::PhoneIdentified { phone, video_codec } => {
+                        hevc_phone = (video_codec == VideoCodec::H265).then(|| phone_key(&phone));
+                    }
                     Event::Connected => {
                         if media.is_none() {
                             set_stage(progress, WorkerStage::StartingMedia);
                             media = Some(LiveMedia::start(
                                 media_config,
                                 audio_output,
+                                session.video_codec(),
                                 display.clone(),
                                 Arc::clone(audio_status),
                                 Arc::clone(progress),
@@ -3466,10 +3617,13 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
                 let started = Instant::now();
                 media.poll(&mut session, controls)?;
                 media.record_busy(started);
-                if progress
-                    .lock()
-                    .is_ok_and(|progress| progress.video_frames > 0)
-                {
+                let video_started = match session.video_codec() {
+                    VideoCodec::H264 => progress
+                        .lock()
+                        .is_ok_and(|progress| progress.video_frames > 0),
+                    VideoCodec::H265 => media.first_frame_rendered,
+                };
+                if video_started {
                     first_video = None;
                 }
                 if let Some(watchdog) = first_video.as_mut() {
@@ -3489,8 +3643,13 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
                         }
                         FirstVideoAction::Expired => {
                             tracing::warn!(
+                                codec = session.video_codec().name(),
                                 "Android Auto phone sent no video after connecting; restarting the session"
                             );
+                            hevc_failure = Some(format!(
+                                "no video on screen within {:?} of connecting",
+                                FirstVideoWatchdog::TIMEOUT
+                            ));
                             return Err(format!(
                                 "Android Auto phone sent no video within {:?} of connecting",
                                 FirstVideoWatchdog::TIMEOUT
@@ -3616,6 +3775,24 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
         }
     })();
 
+    if let (Some(phone), Err(error)) = (hevc_phone.as_deref(), &session_result) {
+        let video_shown = media
+            .as_ref()
+            .is_some_and(|media| media.first_frame_rendered);
+        let reason = hevc_failure
+            .or_else(|| media.as_mut().and_then(|media| media.video_failure.take()))
+            .or_else(|| {
+                (!video_shown).then(|| {
+                    format!(
+                        "session ended before any video was shown: {}",
+                        error.chars().take(200).collect::<String>()
+                    )
+                })
+            });
+        if let Some(reason) = reason {
+            video_codecs.record_hevc_failure(phone, &reason);
+        }
+    }
     let media_result = media.map_or(Ok(()), LiveMedia::shutdown);
     Ok((session_result.and(media_result), session.into_inner()))
 }
@@ -3654,7 +3831,7 @@ mod tests {
         annex_b.extend_from_slice(&[0, 0, 0, 1]);
         annex_b.extend_from_slice(&idr);
 
-        let mut adapter = H264Adapter::default();
+        let mut adapter = VideoAdapter::new(WireVideoCodec::H264);
         let adapted = adapter
             .adapt(Some(9_876_543), &annex_b)
             .expect("valid Annex-B access unit");
@@ -3682,11 +3859,117 @@ mod tests {
         assert_eq!(frame.data, expected);
     }
 
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&text[index..index + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    fn annex_b(units: &[&[u8]]) -> Vec<u8> {
+        let mut stream = Vec::new();
+        for (index, unit) in units.iter().enumerate() {
+            stream.extend_from_slice(if index % 2 == 0 {
+                &[0, 0, 0, 1][..]
+            } else {
+                &[0, 0, 1][..]
+            });
+            stream.extend_from_slice(unit);
+        }
+        stream
+    }
+
+    #[test]
+    fn hevc_codec_config_then_pictures_produce_hvcc_and_length_prefixed_frames() {
+        let vps = hex("40010c01ffff016000000300b0000003000003005a170240");
+        let sps = hex(
+            "420101016000000300b0000003000003005aa0064201e16205ee45914bff2e7f13fac05a8101010040",
+        );
+        let pps = hex("4401c072f45364");
+        let idr = [0x28, 0x01, 0xaf, 0x30, 0xf1];
+        let trailing = [0x02, 0x01, 0xd0, 0x2a];
+        let mut adapter = VideoAdapter::new(WireVideoCodec::H265);
+
+        let config = adapter
+            .adapt(None, &annex_b(&[&vps, &sps, &pps]))
+            .expect("codec config");
+        assert!(config.frame.is_none());
+        let configuration = config.configuration.expect("hvcC configuration");
+        assert_eq!(configuration.codec, WireVideoCodec::H265);
+        assert_eq!(configuration.nal_length_bytes, 4);
+        assert_eq!(
+            configuration.codec_data,
+            crate::h265_hvcc::hvcc_record(&vps, &sps, &pps).expect("hvcC")
+        );
+        assert_eq!(configuration.codec_data[21] & 0x03, 3);
+        prelude_media::VideoPipelinePlan::new(&configuration).expect("shared HEVC pipeline plan");
+
+        let key = adapter
+            .adapt(Some(33_000_000), &annex_b(&[&idr]))
+            .expect("IRAP picture");
+        assert!(key.configuration.is_none());
+        let frame = key.frame.expect("IRAP frame");
+        assert_eq!(frame.codec, WireVideoCodec::H265);
+        assert_eq!(frame.presentation_time_ns, Some(33_000_000));
+        assert!(frame.is_key_frame());
+        assert_eq!(frame.nal_units.len(), 1);
+        assert_eq!(frame.nal_units[0].unit_type, 20);
+        assert_eq!(frame.nal_units[0].payload_offset, 4);
+        let mut expected = (idr.len() as u32).to_be_bytes().to_vec();
+        expected.extend_from_slice(&idr);
+        assert_eq!(frame.data, expected);
+
+        let delta = adapter
+            .adapt(Some(66_000_000), &annex_b(&[&trailing]))
+            .expect("trailing picture")
+            .frame
+            .expect("trailing frame");
+        assert!(!delta.is_key_frame());
+        assert_eq!(delta.nal_units[0].unit_type, 1);
+        assert_eq!(delta.nonce_counter, frame.nonce_counter + 1);
+
+        let inline = adapter
+            .adapt(None, &annex_b(&[&vps, &sps, &pps, &idr]))
+            .expect("in-band parameter sets");
+        assert!(inline.configuration.is_none());
+        assert_eq!(
+            inline
+                .frame
+                .expect("frame")
+                .nal_units
+                .iter()
+                .map(|unit| unit.unit_type)
+                .collect::<Vec<_>>(),
+            [32, 33, 34, 20]
+        );
+    }
+
+    #[test]
+    fn hevc_parameter_sets_are_never_rewritten_and_pictures_wait_for_them() {
+        let vps = hex("40010c01ffff016000000300b0000003000003005a170240");
+        let sps = hex(
+            "420101016000000300b0000003000003005aa0064201e16205ee45914bff2e7f13fac05a8101010040",
+        );
+        let pps = hex("4401c072f45364");
+        let mut adapter = VideoAdapter::new(WireVideoCodec::H265);
+        let early = adapter
+            .adapt(None, &annex_b(&[&[0x26, 0x01, 0xaf]]))
+            .expect("picture before parameter sets");
+        assert!(early.configuration.is_none() && early.frame.is_none());
+        let partial = adapter
+            .adapt(None, &annex_b(&[&vps, &sps]))
+            .expect("missing PPS");
+        assert!(partial.configuration.is_none());
+        adapter.adapt(None, &annex_b(&[&pps])).expect("PPS");
+        assert_eq!(adapter.parameter_sets, [Some(vps), Some(sps), Some(pps)]);
+        assert!(adapter.adapt(None, &annex_b(&[&[0x40, 0x00]])).is_err());
+    }
+
     #[test]
     fn annex_b_parser_rejects_malformed_empty_and_oversized_units() {
         assert!(annex_b_units(b"not-annex-b").is_err());
         assert!(annex_b_units(&[0, 0, 1, 0, 0, 1, 0x65]).is_err());
-        assert!(annex_b_units(&vec![0; MAX_H264_ACCESS_UNIT_BYTES + 1]).is_err());
+        assert!(annex_b_units(&vec![0; MAX_VIDEO_ACCESS_UNIT_BYTES + 1]).is_err());
         let oversized_sps = vec![0x67; usize::from(u16::MAX) + 1];
         assert!(h264_avcc(&oversized_sps, &[0x68, 1]).is_err());
     }

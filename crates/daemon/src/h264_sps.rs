@@ -13,7 +13,7 @@ pub fn force_low_latency_sps(nal: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn rbsp_from_ebsp(ebsp: &[u8]) -> Vec<u8> {
+pub(crate) fn rbsp_from_ebsp(ebsp: &[u8]) -> Vec<u8> {
     let mut rbsp = Vec::with_capacity(ebsp.len());
     let mut index = 0;
     while index < ebsp.len() {
@@ -285,7 +285,7 @@ fn copy_se(reader: &mut BitReader<'_>, writer: &mut BitWriter) -> Result<i32, St
     Ok(value)
 }
 
-fn read_ue(reader: &mut BitReader<'_>) -> Result<u32, String> {
+pub(crate) fn read_ue(reader: &mut BitReader<'_>) -> Result<u32, String> {
     let mut zeros = 0_u32;
     while !reader.read_bit()? {
         zeros = zeros.saturating_add(1);
@@ -327,17 +327,17 @@ fn write_se(writer: &mut BitWriter, value: i32) -> Result<(), String> {
 }
 
 #[derive(Debug)]
-struct BitReader<'a> {
+pub(crate) struct BitReader<'a> {
     bytes: &'a [u8],
     bit: usize,
 }
 
 impl<'a> BitReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, bit: 0 }
     }
 
-    fn read_bit(&mut self) -> Result<bool, String> {
+    pub(crate) fn read_bit(&mut self) -> Result<bool, String> {
         let byte_index = self.bit / 8;
         if byte_index >= self.bytes.len() {
             return Err("unexpected end of SPS RBSP".to_owned());
@@ -348,7 +348,7 @@ impl<'a> BitReader<'a> {
         Ok(bit)
     }
 
-    fn read_bits(&mut self, count: u32) -> Result<u32, String> {
+    pub(crate) fn read_bits(&mut self, count: u32) -> Result<u32, String> {
         let mut value = 0_u32;
         for _ in 0..count {
             value = (value << 1) | u32::from(self.read_bit()?);

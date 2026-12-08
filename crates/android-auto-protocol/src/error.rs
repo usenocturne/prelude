@@ -34,6 +34,13 @@ pub enum Error {
     Tls(&'static str),
     #[error("Android Auto microphone flow-control backlog is full")]
     Backpressure,
+    #[error(
+        "Android Auto phone selected video codec {selected:?} but the head unit advertised {advertised}"
+    )]
+    UnadvertisedVideoCodec {
+        advertised: i32,
+        selected: Option<i32>,
+    },
     #[error("Android Auto session was cancelled")]
     Cancelled,
 }
