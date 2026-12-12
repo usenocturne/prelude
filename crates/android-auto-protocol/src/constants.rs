@@ -1,5 +1,28 @@
-pub const VERSION_MAJOR: u16 = 1;
-pub const VERSION_MINOR: u16 = 7;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProtocolVersion(pub u16, pub u16);
+
+impl ProtocolVersion {
+    pub const PREFERRED: Self = Self(6, 1);
+
+    pub(crate) fn fallback(self) -> Option<Self> {
+        [Self(6, 0), Self(5, 1), Self(5, 0), Self(4, 3), Self(1, 7)]
+            .into_iter()
+            .find(|version| *version <= self)
+    }
+
+    pub(crate) fn requires_media_ack(self, channel_id: u8) -> bool {
+        match channel_id {
+            channel::VIDEO => self < Self(6, 0),
+            _ => self < Self(5, 0),
+        }
+    }
+}
+
+impl std::fmt::Display for ProtocolVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.0, self.1)
+    }
+}
 
 pub const FLAG_PLAINTEXT: u8 = 0x03;
 pub const FRAME_TYPE_MASK: u8 = 0x03;

@@ -11,13 +11,13 @@ use std::{
 use prost::Message;
 
 use crate::{
-    DriverPosition, Error, Result,
+    DriverPosition, Error, ProtocolVersion, Result,
     constants::{
         FLAG_ENCRYPTED, FLAG_ENCRYPTED_CONTROL, FLAG_ENCRYPTED_CONTROL_BASE, FLAG_ENCRYPTED_SIGNAL,
         FLAG_ENCRYPTED_SPECIFIC_BASE, FLAG_PLAINTEXT, FRAME_TYPE_BULK, FRAME_TYPE_FIRST,
         FRAME_TYPE_LAST, FRAME_TYPE_MASK, FRAME_TYPE_MIDDLE, MAX_MIC_BACKLOG, MAX_MIC_PCM,
-        MAX_REASSEMBLED_PAYLOAD, MAX_TOUCH_POINTERS, MEDIA_CODEC_PCM, STATUS_OK, VERSION_MAJOR,
-        VERSION_MINOR, VideoCodec, channel, message, sensor,
+        MAX_REASSEMBLED_PAYLOAD, MAX_TOUCH_POINTERS, MEDIA_CODEC_PCM, STATUS_OK, VideoCodec,
+        channel, message, sensor,
     },
     frame::{
         FrameDecoder, MessageAssembler, PhysicalFrame, encode_encrypted_frame, encode_plain_frame,
@@ -26,7 +26,7 @@ use crate::{
         Ack, AudioFocusRequest, BatteryStatusNotification, BluetoothAuthenticationResult,
         BluetoothPairingRequest, ChannelOpenRequest, MediaOptions, MicrophoneRequest,
         MicrophoneResponse, Ping, SensorBatch, SensorRequest, ServiceDiscoveryRequest, Setup,
-        ShutdownRequest, Start, TouchPointMessage, VideoFocusNotification,
+        ShutdownRequest, Start, TouchPointMessage, VersionResponseOptions, VideoFocusNotification,
         VoiceSessionNotification, ack, auth_complete, bluetooth_authentication,
         bluetooth_pairing_response, decode, input_key, input_rotary, input_touch,
         service_discovery_message, setup_ok, setup_ok_with_window, status_ok,
@@ -121,6 +121,34 @@ impl Default for SessionConfig {
 }
 
 impl SessionConfig {
+    fn valid_ping_timing(interval: Duration, timeout: Duration) -> bool {
+        (Duration::from_millis(250)..=Duration::from_secs(5)).contains(&interval)
+            && timeout > interval
+            && timeout <= Duration::from_secs(30)
+    }
+
+    fn apply_version_options(&mut self, payload: &[u8]) {
+        let Ok(options) = decode::<VersionResponseOptions>("version options", payload) else {
+            return;
+        };
+        let Some(ping) = options
+            .connection_configuration
+            .and_then(|c| c.ping_configuration)
+        else {
+            return;
+        };
+        let (Some(interval), Some(timeout)) = (ping.interval_ms, ping.timeout_ms) else {
+            return;
+        };
+        let interval = Duration::from_millis(interval.into());
+        let timeout = Duration::from_millis(timeout.into());
+        if Self::valid_ping_timing(interval, timeout) {
+            self.ping_interval = interval;
+            // Keep the local transport's minimum silence window, especially over Wi-Fi.
+            self.ping_timeout = self.ping_timeout.max(timeout);
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         validate_head_unit_name(&self.head_unit_name)?;
         if let Some(address) = &self.bluetooth_address {
@@ -141,10 +169,7 @@ impl SessionConfig {
                 "pre-running timeout is outside the supported range",
             ));
         }
-        if !(Duration::from_millis(250)..=Duration::from_secs(5)).contains(&self.ping_interval)
-            || self.ping_timeout <= self.ping_interval
-            || self.ping_timeout > Duration::from_secs(30)
-        {
+        if !Self::valid_ping_timing(self.ping_interval, self.ping_timeout) {
             return Err(Error::InvalidMessage("ping timing is invalid"));
         }
         if !(Duration::from_millis(100)..=Duration::from_secs(5)).contains(&self.shutdown_timeout) {
@@ -577,10 +602,16 @@ struct QueuedMicrophoneFrame {
     pcm: Vec<u8>,
 }
 
+struct PlaybackSession {
+    id: i32,
+    requires_ack: bool,
+}
+
 pub struct Session<T> {
     transport: T,
     config: SessionConfig,
     state: SessionState,
+    requested_version: ProtocolVersion,
     decoder: FrameDecoder,
     plaintext: MessageAssembler,
     tls_cleartext: TlsCleartextAssembler,
@@ -590,7 +621,7 @@ pub struct Session<T> {
     last_ping: Option<Instant>,
     shutdown_deadline: Option<Instant>,
     keyframe_deadline: Option<Instant>,
-    sessions: BTreeMap<u8, i32>,
+    playback: BTreeMap<u8, PlaybackSession>,
     microphone_open: bool,
     microphone_max_unacked: usize,
     microphone_unacked: usize,
@@ -628,6 +659,7 @@ impl<T: Read + Write + Send> Session<T> {
             transport,
             config,
             state: SessionState::Created,
+            requested_version: ProtocolVersion::PREFERRED,
             decoder: FrameDecoder::new(),
             plaintext: MessageAssembler::default(),
             tls_cleartext: TlsCleartextAssembler::default(),
@@ -637,7 +669,7 @@ impl<T: Read + Write + Send> Session<T> {
             last_ping: None,
             shutdown_deadline: None,
             keyframe_deadline: None,
-            sessions: BTreeMap::new(),
+            playback: BTreeMap::new(),
             microphone_open: false,
             microphone_max_unacked: 1,
             microphone_unacked: 0,
@@ -659,6 +691,10 @@ impl<T: Read + Write + Send> Session<T> {
         self.video_codec
     }
 
+    pub fn protocol_version(&self) -> Option<ProtocolVersion> {
+        self.tls.as_ref().map(|_| self.requested_version)
+    }
+
     pub fn take_link_window(&mut self) -> LinkWindow {
         std::mem::take(&mut self.link)
     }
@@ -673,10 +709,7 @@ impl<T: Read + Write + Send> Session<T> {
                 operation: "starting the session more than once",
             });
         }
-        let mut version = Vec::with_capacity(4);
-        version.extend_from_slice(&VERSION_MAJOR.to_be_bytes());
-        version.extend_from_slice(&VERSION_MINOR.to_be_bytes());
-        self.write_plain(channel::CONTROL, message::VERSION_REQUEST, &version)?;
+        self.send_version_request(self.requested_version)?;
         self.started_at = Some(now);
         self.last_inbound = Some(now);
         self.state = SessionState::Version;
@@ -1076,22 +1109,43 @@ impl<T: Read + Write + Send> Session<T> {
         }
     }
 
+    fn send_version_request(&mut self, version: ProtocolVersion) -> Result<()> {
+        let [m0, m1] = version.0.to_be_bytes();
+        let [n0, n1] = version.1.to_be_bytes();
+        self.write_plain(
+            channel::CONTROL,
+            message::VERSION_REQUEST,
+            &[m0, m1, n0, n1],
+        )?;
+        self.requested_version = version;
+        Ok(())
+    }
+
     fn handle_version_response(&mut self, payload: &[u8]) -> Result<()> {
-        let [m0, m1, n0, n1, s0, s1, ..] = *payload else {
+        let [m0, m1, n0, n1, s0, s1, ref options @ ..] = *payload else {
             return Err(Error::VersionResponseTruncated {
                 actual: payload.len(),
             });
         };
-        let major = u16::from_be_bytes([m0, m1]);
-        let minor = u16::from_be_bytes([n0, n1]);
+        let offered = ProtocolVersion(u16::from_be_bytes([m0, m1]), u16::from_be_bytes([n0, n1]));
         let status = u16::from_be_bytes([s0, s1]);
-        if major != VERSION_MAJOR || minor != VERSION_MINOR || status != 0 {
+        // Phones can reply with their maximum and use our last request for feature selection.
+        // Confirm a lower version once before starting TLS, never promote above our request.
+        if status == 0
+            && offered < self.requested_version
+            && self.requested_version == ProtocolVersion::PREFERRED
+            && let Some(version) = offered.fallback()
+        {
+            return self.send_version_request(version);
+        }
+        if status != 0 || offered < self.requested_version {
             return Err(Error::VersionRejected {
-                major,
-                minor,
+                requested: self.requested_version,
+                offered,
                 status,
             });
         }
+        self.config.apply_version_options(options);
         let mut tls = AapTls::new()?;
         let client_hello = tls.start()?;
         if client_hello.is_empty() {
@@ -1336,8 +1390,9 @@ impl<T: Read + Write + Send> Session<T> {
                 });
                 self.link.record_phone_ping(gap);
                 self.phone_ping = Some((timestamp, arrived));
-                self.write_plain(
+                self.send_encrypted(
                     channel::CONTROL,
+                    FLAG_ENCRYPTED_SIGNAL,
                     message::PING_RESPONSE,
                     &Ping {
                         timestamp: Some(timestamp),
@@ -1545,7 +1600,7 @@ impl<T: Read + Write + Send> Session<T> {
                 if !is_annex_b(annex_b) {
                     return Err(Error::InvalidMessage("video frame is not Annex-B"));
                 }
-                self.send_media_ack(channel::VIDEO)?;
+                self.acknowledge_media(channel::VIDEO)?;
                 Ok(vec![Event::Video {
                     timestamp,
                     annex_b: annex_b.to_vec(),
@@ -1571,7 +1626,7 @@ impl<T: Read + Write + Send> Session<T> {
                 Ok(Vec::new())
             }
             message::AV_STOP => {
-                self.sessions.remove(&channel::VIDEO);
+                self.playback.remove(&channel::VIDEO);
                 Ok(Vec::new())
             }
             _ => Err(Error::InvalidMessage("unsupported video message")),
@@ -1617,7 +1672,7 @@ impl<T: Read + Write + Send> Session<T> {
                         "PCM payload is not sample-frame aligned",
                     ));
                 }
-                self.send_media_ack(channel_id)?;
+                self.acknowledge_media(channel_id)?;
                 Ok(vec![Event::Audio {
                     channel: audio_channel,
                     timestamp,
@@ -1625,7 +1680,7 @@ impl<T: Read + Write + Send> Session<T> {
                 }])
             }
             message::AV_STOP => {
-                self.sessions.remove(&channel_id);
+                self.playback.remove(&channel_id);
                 Ok(Vec::new())
             }
             _ => Err(Error::InvalidMessage("unsupported audio message")),
@@ -1778,23 +1833,34 @@ impl<T: Read + Write + Send> Session<T> {
                 "AV start selected an invalid session or config",
             ));
         }
-        self.sessions.insert(channel_id, session_id);
+        const ACKLESS: i32 = 2;
+        let requires_ack = match start.ack_mode {
+            Some(ACKLESS) => false,
+            Some(0 | 1) => true,
+            _ => self.requested_version.requires_media_ack(channel_id),
+        };
+        self.playback.insert(
+            channel_id,
+            PlaybackSession {
+                id: session_id,
+                requires_ack,
+            },
+        );
         Ok(())
     }
 
-    fn send_media_ack(&mut self, channel_id: u8) -> Result<()> {
-        let session_id = self
-            .sessions
-            .get(&channel_id)
-            .copied()
-            .ok_or(Error::InvalidMessage(
-                "media arrived before its AV start indication",
-            ))?;
+    fn acknowledge_media(&mut self, channel_id: u8) -> Result<()> {
+        let playback = self.playback.get(&channel_id).ok_or(Error::InvalidMessage(
+            "media arrived before its AV start indication",
+        ))?;
+        if !playback.requires_ack {
+            return Ok(());
+        }
         self.send_encrypted(
             channel_id,
             FLAG_ENCRYPTED_SIGNAL,
             message::AV_ACK,
-            &ack(session_id),
+            &ack(playback.id),
         )
     }
 
@@ -1890,10 +1956,11 @@ impl<T: Read + Write + Send> Session<T> {
         let started = self.started_at.ok_or(Error::InvalidState {
             operation: "sending a ping before session start",
         })?;
-        let micros = now.saturating_duration_since(started).as_micros();
-        let timestamp = i64::try_from(micros).unwrap_or(i64::MAX);
-        self.write_plain(
+        let nanos = now.saturating_duration_since(started).as_nanos();
+        let timestamp = i64::try_from(nanos).unwrap_or(i64::MAX);
+        self.send_encrypted(
             channel::CONTROL,
+            FLAG_ENCRYPTED_SIGNAL,
             message::PING_REQUEST,
             &Ping {
                 timestamp: Some(timestamp),
@@ -2254,20 +2321,35 @@ mod tests {
         FrameDecoder::new().push(bytes).expect("written frames")
     }
 
-    fn secure_session() -> (Session<MemoryTransport>, PhoneTls, Instant) {
+    fn secure_session(peer: ProtocolVersion) -> (Session<MemoryTransport>, PhoneTls, Instant) {
         let now = Instant::now();
         let mut session = session();
         let mut phone = PhoneTls::new();
         session.start_at(now).expect("start");
         session.transport.take_written();
+        let [m0, m1] = peer.0.to_be_bytes();
+        let [n0, n1] = peer.1.to_be_bytes();
         let version = encode_plain_frame(
             channel::CONTROL,
             FLAG_PLAINTEXT,
             message::VERSION_RESPONSE,
-            &[0, 1, 0, 7, 0, 0],
+            &[m0, m1, n0, n1, 0, 0],
         )
         .expect("version");
         session.ingest_at(&version, now).expect("version response");
+        if peer < ProtocolVersion::PREFERRED {
+            assert_eq!(session.state(), SessionState::Version);
+            assert_eq!(session.protocol_version(), None);
+            assert_eq!(
+                session.transport.take_written(),
+                [0, 3, 0, 6, 0, 1, m0, m1, n0, n1]
+            );
+            session.ingest_at(&version, now).expect("confirm fallback");
+        }
+        assert_eq!(
+            session.protocol_version(),
+            Some(peer.min(ProtocolVersion::PREFERRED))
+        );
 
         for _ in 0..8 {
             let hu_frames = decode_written(&session.transport.take_written());
@@ -2306,13 +2388,14 @@ mod tests {
     }
 
     fn discovered_session() -> (Session<MemoryTransport>, PhoneTls, Instant) {
-        discovered_session_with(VideoCodec::H264)
+        discovered_session_with(VideoCodec::H264, ProtocolVersion::PREFERRED)
     }
 
     fn discovered_session_with(
         video_codec: VideoCodec,
+        peer: ProtocolVersion,
     ) -> (Session<MemoryTransport>, PhoneTls, Instant) {
-        let (mut session, mut phone, now) = secure_session();
+        let (mut session, mut phone, now) = secure_session(peer);
         session.config.video_codec = VideoCodecChooser::fixed(video_codec);
         let request = phone.encrypted_frames(
             channel::CONTROL,
@@ -2357,15 +2440,16 @@ mod tests {
     }
 
     #[test]
-    fn version_request_is_the_livi_1_7_golden() {
+    fn version_request_is_the_livi_6_1_golden() {
         let mut session = session();
         session.start_at(Instant::now()).expect("start");
-        assert_eq!(session.transport.written, [0, 3, 0, 6, 0, 1, 0, 1, 0, 7]);
+        assert_eq!(session.transport.written, [0, 3, 0, 6, 0, 1, 0, 6, 0, 1]);
         assert_eq!(session.state(), SessionState::Version);
+        assert_eq!(session.protocol_version(), None);
     }
 
     #[test]
-    fn version_response_requires_exact_1_7_and_starts_tls() {
+    fn newer_phone_ceiling_starts_tls_at_the_requested_version() {
         let now = Instant::now();
         let mut session = session();
         session.start_at(now).expect("start");
@@ -2374,11 +2458,12 @@ mod tests {
             channel::CONTROL,
             FLAG_PLAINTEXT,
             message::VERSION_RESPONSE,
-            &[0, 1, 0, 7, 0, 0],
+            &[0, 6, 0, 2, 0, 0],
         )
         .expect("response");
         session.ingest_at(&response, now).expect("version");
         assert_eq!(session.state(), SessionState::TlsHandshake);
+        assert_eq!(session.protocol_version(), Some(ProtocolVersion(6, 1)));
         let frames = FrameDecoder::new()
             .push(&session.transport.written)
             .expect("ClientHello frame");
@@ -2391,13 +2476,44 @@ mod tests {
     }
 
     #[test]
-    fn version_response_with_trailing_bytes_starts_tls() {
-        let mut session = session();
-        session.start_at(Instant::now()).expect("start");
-        session
-            .handle_version_response(&[0, 1, 0, 7, 0, 0, 0, 1, 0, 6])
-            .expect("version");
-        assert_eq!(session.state(), SessionState::TlsHandshake);
+    fn only_the_confirmed_version_supplies_ping_timing() {
+        // Connection configuration with an 8 s timeout and a 1 s interval.
+        let response = [
+            0, 6, 0, 0, 0, 0, 0x0a, 8, 0x0a, 6, 8, 0xc0, 0x3e, 16, 0xe8, 7,
+        ];
+        for (local_timeout, expected) in [(5, 8), (12, 12)] {
+            let mut session = session();
+            session.config.ping_timeout = Duration::from_secs(local_timeout);
+            session.start_at(Instant::now()).expect("start");
+            session
+                .handle_version_response(&response)
+                .expect("fallback");
+            assert_eq!(session.config.ping_interval, Duration::from_millis(1500));
+            session
+                .handle_version_response(&response)
+                .expect("confirmation");
+            assert_eq!(session.config.ping_interval, Duration::from_secs(1));
+            assert_eq!(session.config.ping_timeout, Duration::from_secs(expected));
+        }
+    }
+
+    #[test]
+    fn unusable_version_options_leave_local_timing_intact() {
+        for options in [
+            &[][..],
+            &[0, 1, 0, 6],
+            &[10, 4, 10, 2, 8, 1],
+            &[10, 6, 10, 4, 8, 1, 16, 0],
+            &[10, 8, 10, 6, 8, 0xe8, 7, 16, 0xe8, 7],
+        ] {
+            let mut session = session();
+            session.start_at(Instant::now()).expect("start");
+            let response = [&[0, 6, 0, 1, 0, 0], options].concat();
+            session.handle_version_response(&response).expect("version");
+            assert_eq!(session.state(), SessionState::TlsHandshake);
+            assert_eq!(session.config.ping_interval, Duration::from_millis(1500));
+            assert_eq!(session.config.ping_timeout, Duration::from_secs(5));
+        }
     }
 
     #[test]
@@ -2409,11 +2525,44 @@ mod tests {
             session.handle_version_response(&[0, 1]),
             Err(Error::VersionResponseTruncated { actual: 2 })
         ));
-        assert!(
+        session.transport.take_written();
+        for response in [
+            [0, 1, 0, 6, 0, 0],
+            [0, 6, 0, 0, 0xff, 0xff],
+            [0, 6, 0, 1, 0, 1],
+        ] {
+            assert!(matches!(
+                session.handle_version_response(&response),
+                Err(Error::VersionRejected { .. })
+            ));
+        }
+        assert!(session.transport.written.is_empty());
+        assert_eq!(session.protocol_version(), None);
+    }
+
+    #[test]
+    fn version_fallback_is_bounded_and_cannot_promote() {
+        for (reply, accepted) in [(5, true), (4, false)] {
+            let mut session = session();
+            session.start_at(Instant::now()).expect("start");
+            session.transport.take_written();
             session
-                .handle_version_response(&[0, 1, 0, 6, 0, 0])
-                .is_err()
-        );
+                .handle_version_response(&[0, 5, 0, 2, 0, 0])
+                .expect("fallback");
+            assert_eq!(
+                session.transport.take_written(),
+                [0, 3, 0, 6, 0, 1, 0, 5, 0, 1]
+            );
+            let result = session.handle_version_response(&[0, reply, 0, 2, 0, 0]);
+            if accepted {
+                result.expect("final version");
+                assert_eq!(session.protocol_version(), Some(ProtocolVersion(5, 1)));
+            } else {
+                assert!(matches!(result, Err(Error::VersionRejected { .. })));
+                assert!(session.transport.written.is_empty());
+                assert_eq!(session.protocol_version(), None);
+            }
+        }
     }
 
     #[test]
@@ -2743,7 +2892,7 @@ mod tests {
             (DriverPosition::Center, 2, 170),
             (DriverPosition::Right, 1, 171),
         ] {
-            let (mut session, mut phone, now) = secure_session();
+            let (mut session, mut phone, now) = secure_session(ProtocolVersion::PREFERRED);
             session.config.driver_position = position;
             session.config.video_density_dpi = density;
             let request =
@@ -2775,6 +2924,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn discovery_ping_and_timestamp_echo_are_encrypted() {
+        let (mut session, mut phone, now) = discovered_session();
+        let frames = decode_written(&session.transport.written);
+        assert!(
+            frames
+                .iter()
+                .all(|frame| frame.flags == FLAG_ENCRYPTED_SIGNAL)
+        );
+        let messages = drain_hu_messages(&mut session, &mut phone);
+        let (_, _, payload) = messages
+            .iter()
+            .find(|(_, id, _)| *id == message::PING_REQUEST)
+            .expect("initial ping");
+        let ping: Ping = decode("ping", payload).expect("ping");
+        assert_eq!(ping.timestamp, Some(1_000_000));
+        let reply = phone.encrypted_frames(channel::CONTROL, message::PING_RESPONSE, payload);
+        session
+            .ingest_at(&reply, now + Duration::from_millis(2))
+            .expect("response");
+        assert_eq!(session.take_link_window().ping_round_trips, 1);
+
+        let echo = [0x08, 0xe8, 0x07];
+        let request = phone.encrypted_frames(channel::CONTROL, message::PING_REQUEST, &echo);
+        session
+            .ingest_at(&request, now + Duration::from_millis(3))
+            .expect("request");
+        let frames = decode_written(&session.transport.written);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].flags, FLAG_ENCRYPTED_SIGNAL);
+        assert_eq!(
+            drain_hu_messages(&mut session, &mut phone),
+            [(channel::CONTROL, message::PING_RESPONSE, echo.to_vec())]
+        );
     }
 
     #[test]
@@ -3048,7 +3233,11 @@ mod tests {
     }
 
     fn running_session() -> (Session<MemoryTransport>, PhoneTls, Instant) {
-        let (mut session, mut phone, now) = discovered_session();
+        running_session_for(ProtocolVersion::PREFERRED)
+    }
+
+    fn running_session_for(peer: ProtocolVersion) -> (Session<MemoryTransport>, PhoneTls, Instant) {
+        let (mut session, mut phone, now) = discovered_session_with(VideoCodec::H264, peer);
         let _ = drain_hu_messages(&mut session, &mut phone);
         let setup = phone.encrypted_frames(
             channel::VIDEO,
@@ -3083,7 +3272,8 @@ mod tests {
         video_codec: VideoCodec,
         selected: i32,
     ) -> (Result<Vec<Event>>, Session<MemoryTransport>, PhoneTls) {
-        let (mut session, mut phone, now) = discovered_session_with(video_codec);
+        let (mut session, mut phone, now) =
+            discovered_session_with(video_codec, ProtocolVersion::PREFERRED);
         let setup = phone.encrypted_frames(
             channel::VIDEO,
             message::AV_SETUP_REQUEST,
@@ -3098,7 +3288,8 @@ mod tests {
 
     #[test]
     fn hevc_sessions_advertise_and_accept_only_h265() {
-        let (mut session, mut phone, _) = discovered_session_with(VideoCodec::H265);
+        let (mut session, mut phone, _) =
+            discovered_session_with(VideoCodec::H265, ProtocolVersion::PREFERRED);
         let discovery = drain_hu_messages(&mut session, &mut phone)
             .into_iter()
             .find(|(_, message_id, _)| *message_id == message::SERVICE_DISCOVERY_RESPONSE)
@@ -3139,7 +3330,7 @@ mod tests {
             ("hevc-phone", VideoCodec::H265),
             ("other", VideoCodec::H264),
         ] {
-            let (mut session, mut phone, now) = secure_session();
+            let (mut session, mut phone, now) = secure_session(ProtocolVersion::PREFERRED);
             session.config.video_codec = VideoCodecChooser::new(|phone| {
                 if phone.instance_id.as_deref() == Some("hevc-phone") {
                     VideoCodec::H265
@@ -3244,14 +3435,95 @@ mod tests {
     }
 
     #[test]
-    fn video_and_audio_frames_ack_the_negotiated_session_ids() {
+    fn playback_ack_defaults_follow_the_negotiated_version() {
+        for (peer, video_ack, audio_ack) in [
+            (ProtocolVersion(4, 3), true, true),
+            (ProtocolVersion(5, 0), true, false),
+            (ProtocolVersion(5, 1), true, false),
+            (ProtocolVersion(6, 0), false, false),
+            (ProtocolVersion(6, 1), false, false),
+            (ProtocolVersion(6, 2), false, false),
+        ] {
+            let (mut session, mut phone, now) = running_session_for(peer);
+            for (channel, expected) in [
+                (channel::VIDEO, video_ack),
+                (channel::MEDIA_AUDIO, audio_ack),
+                (channel::GUIDANCE_AUDIO, audio_ack),
+                (channel::SYSTEM_AUDIO, audio_ack),
+            ] {
+                let start = phone.encrypted_frames(channel, message::AV_START, &[8, 7, 16, 0]);
+                session.ingest_at(&start, now).expect("start");
+                let data = phone.encrypted_frames(channel, message::MEDIA, &[0, 0, 1, 0x67]);
+                let events = session.ingest_at(&data, now).expect("media");
+                assert_eq!(events.len(), 1);
+                let replies = drain_hu_messages(&mut session, &mut phone);
+                if expected {
+                    assert_eq!(replies, [(channel, message::AV_ACK, ack(7))]);
+                } else {
+                    assert!(
+                        replies.is_empty(),
+                        "unexpected ACK for {peer} channel {channel}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn start_selects_ack_mode_independently_per_stream_and_stop_revokes_it() {
         let (mut session, mut phone, now) = running_session();
+        // Video uses explicit credits, audio opts out and supplies embedded media options.
+        for (channel, start) in [
+            (channel::VIDEO, &[8, 3, 16, 0, 24, 1][..]),
+            (channel::MEDIA_AUDIO, &[8, 4, 16, 0, 24, 2, 34, 2, 16, 1]),
+        ] {
+            let start = phone.encrypted_frames(channel, message::AV_START, start);
+            session.ingest_at(&start, now).expect("start");
+        }
+        let audio = phone.encrypted_frames(channel::MEDIA_AUDIO, message::MEDIA, &[1, 0, 2, 0]);
+        assert!(matches!(
+            session.ingest_at(&audio, now).expect("audio").as_slice(),
+            [Event::Audio { .. }]
+        ));
+        let video = [0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 1, 0x65];
+        let frame = phone.encrypted_frames(channel::VIDEO, message::MEDIA_WITH_TIMESTAMP, &video);
+        session.ingest_at(&frame, now).expect("video");
+        assert_eq!(
+            drain_hu_messages(&mut session, &mut phone),
+            [(channel::VIDEO, message::AV_ACK, ack(3))]
+        );
+
+        let restart =
+            phone.encrypted_frames(channel::VIDEO, message::AV_START, &[8, 5, 16, 0, 24, 2]);
+        session.ingest_at(&restart, now).expect("restart");
+        let frame = phone.encrypted_frames(channel::VIDEO, message::MEDIA_WITH_TIMESTAMP, &video);
+        assert!(matches!(
+            session.ingest_at(&frame, now).expect("video").as_slice(),
+            [Event::Video {
+                timestamp: Some(9),
+                ..
+            }]
+        ));
+        assert!(drain_hu_messages(&mut session, &mut phone).is_empty());
+        let stop = phone.encrypted_frames(channel::VIDEO, message::AV_STOP, &[]);
+        session.ingest_at(&stop, now).expect("stop");
+        let frame = phone.encrypted_frames(channel::VIDEO, message::MEDIA_WITH_TIMESTAMP, &video);
+        assert!(matches!(
+            session.ingest_at(&frame, now),
+            Err(Error::InvalidMessage(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_video_and_audio_frames_ack_the_negotiated_session_ids() {
+        let (mut session, mut phone, now) = running_session_for(ProtocolVersion(1, 7));
         let video_start = phone.encrypted_frames(
             channel::VIDEO,
             message::AV_START,
             &Start {
                 session_id: Some(7),
                 configuration_index: Some(0),
+                ..Start::default()
             }
             .encode_to_vec(),
         );
@@ -3305,6 +3577,7 @@ mod tests {
             &Start {
                 session_id: Some(11),
                 configuration_index: Some(0),
+                ..Start::default()
             }
             .encode_to_vec(),
         );

@@ -113,11 +113,16 @@ Open **Settings → Display → Dock position** on Prelude and choose **Left** (
 
 On your phone, leave Android Auto's **Driver seat location** on **Default (set by the vehicle)**. Android Auto uses the driver side to choose left or right and the screen dimensions to choose a side or bottom bar.
 
-
-### Video while parked (CarPlay)
+### Video while parked
 
 > [!WARNING]
-> Prelude can't tell whether your car is parked, so please only watch while parked.
+> Only watch while parked. Car Thing can't detect motion. Prelude always reports Park to Android Auto, so stop playback before driving.
+
+#### Android Auto
+
+YouTube can be opened from the app drawer. Other apps may or may not be supported. Audio follows your **Phone audio** setting. This feature requires Android 17 or later. 
+
+#### CarPlay
 
 On iOS 26.4 and later, you can AirPlay video from your iPhone to Prelude. Start a video, tap the AirPlay button, and choose your car. Prelude decodes the stream itself and shows it full screen, and the sound plays through your USB DAC. Stop the video on your iPhone to get back to CarPlay.
 

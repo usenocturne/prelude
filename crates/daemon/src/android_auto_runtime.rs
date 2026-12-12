@@ -30,8 +30,8 @@ use prelude_android_auto_protocol::{
     VideoCodecChooser,
 };
 use prelude_android_auto_protocol::{
-    Button as ProtocolButton, Command, DriverPosition, MediaKey, SessionState, TouchAction,
-    TouchPointer, VideoCodec,
+    Button as ProtocolButton, Command, DriverPosition, MediaKey, ProtocolVersion, SessionState,
+    TouchAction, TouchPointer, VideoCodec,
 };
 use prelude_control::{ImplementationStatus, ProjectionCapabilities};
 use prelude_media::{
@@ -142,6 +142,7 @@ impl WorkerStage {
 struct WorkerProgress {
     stage: WorkerStage,
     session_state: Option<SessionState>,
+    protocol_version: Option<ProtocolVersion>,
     audio_ready: bool,
     input_ready: bool,
     video_ready: bool,
@@ -160,6 +161,7 @@ impl Default for WorkerProgress {
         Self {
             stage: WorkerStage::OpeningAoap,
             session_state: None,
+            protocol_version: None,
             audio_ready: false,
             input_ready: false,
             video_ready: false,
@@ -935,10 +937,15 @@ fn probe_for_progress(progress: WorkerProgress) -> RuntimeProbe {
         } else {
             HealthState::Starting
         },
-        link_detail: if protocol_ready {
-            "Android Auto Protocol 1.7 link is active".to_owned()
-        } else {
-            "negotiating framed Android Auto Protocol 1.7".to_owned()
+        link_detail: match progress.protocol_version {
+            Some(version) if protocol_ready => {
+                format!("Android Auto Protocol {version} link is active")
+            }
+            Some(version) => format!("Android Auto Protocol {version} negotiated"),
+            None => format!(
+                "negotiating Android Auto Protocol {}",
+                ProtocolVersion::PREFERRED
+            ),
         },
         control_state: if control_ready {
             HealthState::Ready
@@ -1037,11 +1044,21 @@ fn is_missing_audio_output(detail: &str) -> bool {
 }
 
 #[cfg(all(target_os = "linux", feature = "linux-media"))]
-fn set_session_state(progress: &SharedProgress, state: SessionState) {
+fn set_session_state(
+    progress: &SharedProgress,
+    state: SessionState,
+    version: Option<ProtocolVersion>,
+) {
     if let Ok(mut progress) = progress.lock()
         && progress.session_state != Some(state)
     {
         progress.session_state = Some(state);
+        if let Some(version) = version
+            && progress.protocol_version != Some(version)
+        {
+            progress.protocol_version = Some(version);
+            tracing::info!(%version, "negotiated Android Auto protocol");
+        }
         tracing::info!(?state, "Android Auto session state");
     }
 }
@@ -3406,7 +3423,7 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
     session
         .start()
         .map_err(|error| format!("starting Android Auto Protocol session failed: {error}"))?;
-    set_session_state(progress, session.state());
+    set_session_state(progress, session.state(), session.protocol_version());
     set_stage(progress, WorkerStage::Negotiating);
 
     let mut media: Option<LiveMedia> = None;
@@ -3469,7 +3486,7 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
                     .record_transport_wait(transport_poll_started.elapsed());
             }
             if media.is_none() {
-                set_session_state(progress, session.state());
+                set_session_state(progress, session.state(), session.protocol_version());
             }
             for event in events {
                 update_progress(progress, |progress| {
@@ -4346,6 +4363,7 @@ mod tests {
         let live_media_without_video_or_microphone = WorkerProgress {
             stage: WorkerStage::Running,
             session_state: Some(SessionState::Running),
+            protocol_version: Some(ProtocolVersion(6, 0)),
             audio_ready: true,
             input_ready: true,
             video_ready: false,
@@ -4359,6 +4377,10 @@ mod tests {
             keyframe_requests: 0,
         };
         let media_only = probe_for_progress(live_media_without_video_or_microphone);
+        assert_eq!(
+            media_only.link_detail,
+            "Android Auto Protocol 6.0 link is active"
+        );
         assert_eq!(media_only.state, HealthState::Starting);
         assert_eq!(media_only.control_state, HealthState::Ready);
         assert_eq!(media_only.authentication_state, HealthState::Ready);

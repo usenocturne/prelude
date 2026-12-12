@@ -13,9 +13,13 @@ pub enum Error {
     )]
     VersionResponseTruncated { actual: usize },
     #[error(
-        "Android Auto version 1.7 was not accepted (phone sent {major}.{minor}, status {status})"
+        "Android Auto version {requested} was not accepted (phone sent {offered}, status {status})"
     )]
-    VersionRejected { major: u16, minor: u16, status: u16 },
+    VersionRejected {
+        requested: crate::ProtocolVersion,
+        offered: crate::ProtocolVersion,
+        status: u16,
+    },
     #[error("Android Auto {kind} is too large ({actual} > {limit})")]
     Oversized {
         kind: &'static str,

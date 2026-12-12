@@ -211,6 +211,12 @@ pub(crate) struct ConnectionConfiguration {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub(crate) struct VersionResponseOptions {
+    #[prost(message, optional, tag = "1")]
+    pub(crate) connection_configuration: Option<ConnectionConfiguration>,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub(crate) struct HeadUnitInfo {
     #[prost(string, optional, tag = "1")]
     pub(crate) make: Option<String>,
@@ -378,6 +384,10 @@ pub(crate) struct Start {
     pub(crate) session_id: Option<i32>,
     #[prost(uint32, optional, tag = "2")]
     pub(crate) configuration_index: Option<u32>,
+    #[prost(int32, optional, tag = "3")]
+    pub(crate) ack_mode: Option<i32>,
+    #[prost(message, optional, tag = "4")]
+    pub(crate) media_options: Option<MediaOptions>,
 }
 
 #[derive(Clone, PartialEq, Message)]
