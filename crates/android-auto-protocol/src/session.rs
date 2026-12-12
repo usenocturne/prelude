@@ -1332,6 +1332,7 @@ impl<T: Read + Write + Send> Session<T> {
                         self.config.audio_output,
                         self.config.bluetooth_address.as_deref(),
                         self.video_codec,
+                        self.requested_version,
                     )
                     .encode_to_vec(),
                 )?;
@@ -2915,6 +2916,7 @@ mod tests {
             for config in &video.video_configs {
                 assert_eq!(config.density, Some(density));
                 let ui = config.ui_config.as_ref().expect("UI");
+                assert_eq!(ui.head_unit_ui_elements, [4]);
                 for insets in [&ui.margins, &ui.content_insets, &ui.stable_content_insets] {
                     let insets = insets.as_ref().expect("insets");
                     assert_eq!(
@@ -2922,6 +2924,38 @@ mod tests {
                         [Some(0); 4]
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_hides_only_the_exit_arrow_on_modern_displays() {
+        for (version, expected) in [
+            (ProtocolVersion(1, 7), &[][..]),
+            (ProtocolVersion(4, 3), &[0x28, 0x04]),
+            (ProtocolVersion(6, 1), &[0x28, 0x04]),
+        ] {
+            let (mut session, mut phone, _) = discovered_session_with(VideoCodec::H265, version);
+            let (_, _, payload) = drain_hu_messages(&mut session, &mut phone)
+                .into_iter()
+                .find(|(_, id, _)| *id == message::SERVICE_DISCOVERY_RESPONSE)
+                .expect("discovery response");
+            let response: crate::proto::ServiceDiscoveryResponse =
+                decode("discovery response", &payload).expect("decode");
+            let video = response
+                .channels
+                .into_iter()
+                .find(|service| service.id == i32::from(channel::VIDEO))
+                .and_then(|service| service.media_sink_service)
+                .expect("video");
+            assert_eq!(video.video_configs.len(), 2);
+            for config in video.video_configs {
+                let ui = config.ui_config.expect("UI");
+                let elements = crate::proto::UiConfig {
+                    head_unit_ui_elements: ui.head_unit_ui_elements,
+                    ..Default::default()
+                };
+                assert_eq!(elements.encode_to_vec(), expected);
             }
         }
     }

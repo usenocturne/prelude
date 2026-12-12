@@ -1,7 +1,7 @@
 use prost::Message;
 
 use crate::{
-    DriverPosition, Error, Result,
+    DriverPosition, Error, ProtocolVersion, Result,
     constants::{
         AV_SETUP_OK, BLUETOOTH_PAIRING_NUMERIC_COMPARISON, MAX_PROTO_PAYLOAD, MEDIA_CODEC_PCM,
         STATUS_OK, VIDEO_FPS_30, VIDEO_FPS_60, VIDEO_RESOLUTION_480P, VideoCodec, channel, sensor,
@@ -66,6 +66,8 @@ pub(crate) struct UiConfig {
     pub(crate) content_insets: Option<Insets>,
     #[prost(message, optional, tag = "3")]
     pub(crate) stable_content_insets: Option<Insets>,
+    #[prost(int32, repeated, packed = "false", tag = "5")]
+    pub(crate) head_unit_ui_elements: Vec<i32>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -566,8 +568,30 @@ pub(crate) fn service_discovery_message(
     audio_output: bool,
     bluetooth_address: Option<&str>,
     video_codec: VideoCodec,
+    protocol: ProtocolVersion,
 ) -> ServiceDiscoveryResponse {
+    const NATIVE_UI_AFFORDANCE: i32 = 4;
     let video_codec_type = video_codec.media_codec_type();
+    let video_config = |frame_rate| VideoConfiguration {
+        codec_resolution: Some(VIDEO_RESOLUTION_480P),
+        frame_rate: Some(frame_rate),
+        width_margin: Some(0),
+        height_margin: Some(0),
+        density: Some(density_dpi),
+        pixel_aspect_ratio_e4: Some(10_000),
+        video_codec_type: Some(video_codec_type),
+        ui_config: Some(UiConfig {
+            margins: Some(empty_insets()),
+            content_insets: Some(empty_insets()),
+            stable_content_insets: Some(empty_insets()),
+            // Android Auto omits controls supplied by the head unit from its own dock.
+            head_unit_ui_elements: if protocol >= ProtocolVersion(4, 3) {
+                vec![NATIVE_UI_AFFORDANCE]
+            } else {
+                Vec::new()
+            },
+        }),
+    };
     let video = Service {
         id: i32::from(channel::VIDEO),
         sensor_source_service: None,
@@ -575,36 +599,7 @@ pub(crate) fn service_discovery_message(
             available_type: Some(video_codec_type),
             audio_type: None,
             audio_configs: Vec::new(),
-            video_configs: vec![
-                VideoConfiguration {
-                    codec_resolution: Some(VIDEO_RESOLUTION_480P),
-                    frame_rate: Some(VIDEO_FPS_60),
-                    width_margin: Some(0),
-                    height_margin: Some(0),
-                    density: Some(density_dpi),
-                    pixel_aspect_ratio_e4: Some(10_000),
-                    video_codec_type: Some(video_codec_type),
-                    ui_config: Some(UiConfig {
-                        margins: Some(empty_insets()),
-                        content_insets: Some(empty_insets()),
-                        stable_content_insets: Some(empty_insets()),
-                    }),
-                },
-                VideoConfiguration {
-                    codec_resolution: Some(VIDEO_RESOLUTION_480P),
-                    frame_rate: Some(VIDEO_FPS_30),
-                    width_margin: Some(0),
-                    height_margin: Some(0),
-                    density: Some(density_dpi),
-                    pixel_aspect_ratio_e4: Some(10_000),
-                    video_codec_type: Some(video_codec_type),
-                    ui_config: Some(UiConfig {
-                        margins: Some(empty_insets()),
-                        content_insets: Some(empty_insets()),
-                        stable_content_insets: Some(empty_insets()),
-                    }),
-                },
-            ],
+            video_configs: vec![video_config(VIDEO_FPS_60), video_config(VIDEO_FPS_30)],
             available_while_in_call: Some(true),
         }),
         input_source_service: None,
@@ -742,6 +737,7 @@ pub fn service_discovery_payload_with_density(
         audio_output,
         bluetooth_address,
         video_codec,
+        ProtocolVersion::PREFERRED,
     )
     .encode_to_vec())
 }
