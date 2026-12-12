@@ -9,7 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = ROOT.parent
-PIN = "bcba74441aa9e35b3a07cc8f087277e8281a5a46"
+PIN = "6c72b0afe0c461f5e14b6256d949737f32d74055"
 
 
 def fail(message: str) -> None:
@@ -95,6 +95,7 @@ gst_base_policy = text(
 gst_bad_policy = text(
     "meta-prelude/recipes-multimedia/gstreamer/gstreamer1.0-plugins-bad_%.bbappend"
 )
+ffmpeg_policy = text("meta-prelude/recipes-multimedia/ffmpeg/ffmpeg_%.bbappend")
 obsolete_bluealsa_policy = ROOT / (
     "meta-prelude/recipes-multimedia/bluealsa/bluealsa_%.bbappend"
 )
@@ -557,8 +558,12 @@ if "iproute2" not in packagegroup:
     fail("core packagegroup lacks the fixed-path ip utility required by NCM link setup")
 if 'LICENSE_FLAGS_ACCEPTED += "commercial_faad2"' not in distro:
     fail("distro does not narrowly accept FAAD2's restricted-policy flag")
-if "commercial_ffmpeg" in distro or "commercial_gstreamer1.0-libav" in distro:
-    fail("hardware-only images must not accept software H.264 decoder license flags")
+if 'LICENSE_FLAGS_ACCEPTED += "commercial_ffmpeg commercial_gstreamer1.0-libav"' not in distro:
+    fail("AirPlay audio requires the FFmpeg and GStreamer libav policy flags")
+if "--disable-everything" not in ffmpeg_policy or set(
+    re.findall(r'--enable-[^"\s]+', ffmpeg_policy)
+) != {"--enable-decoder=ac3,ac3_fixed,eac3", "--enable-parser=ac3"}:
+    fail("FFmpeg must be limited to AC-3 and E-AC-3 audio decoding")
 if "gstreamer1.0-libav" in topology_recipe:
     fail("the direct-OTG topology must not install a software H.264 decoder")
 if 'PACKAGECONFIG:append = " opus"' not in gst_base_policy:
@@ -662,6 +667,7 @@ for media_package in (
     "gstreamer1.0-plugins-good-video4linux2",
     "gstreamer1.0-plugins-bad-faad",
     "gstreamer1.0-plugins-bad-videoparsersbad",
+    "gstreamer1.0-libav",
 ):
     if media_package not in packagegroup:
         fail(f"core packagegroup does not install {media_package}")

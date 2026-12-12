@@ -7,7 +7,7 @@ mod proto;
 mod session;
 mod tls;
 
-pub use constants::{VideoCodec, channel, message};
+pub use constants::{DriverPosition, VideoCodec, channel, message};
 pub use error::{Error, Result};
 pub use frame::{FrameDecoder, PhysicalFrame};
 pub use proto::{

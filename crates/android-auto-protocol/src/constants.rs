@@ -91,6 +91,7 @@ pub mod message {
     pub const MICROPHONE_OPEN_RESPONSE: u16 = 0x8006;
     pub const VIDEO_FOCUS_REQUEST: u16 = 0x8007;
     pub const VIDEO_FOCUS_INDICATION: u16 = 0x8008;
+    pub const MEDIA_OPTIONS: u16 = 0x8014;
 
     pub const SENSOR_START_REQUEST: u16 = 0x8001;
     pub const SENSOR_START_RESPONSE: u16 = 0x8002;
@@ -106,6 +107,13 @@ pub mod message {
     pub const BLUETOOTH_AUTHENTICATION_RESULT: u16 = 0x8004;
 }
 
+pub(crate) mod sensor {
+    pub const GEAR: i32 = 8;
+    pub const NIGHT_MODE: i32 = 10;
+    pub const DRIVING_STATUS: i32 = 13;
+    pub const ADVERTISED: [i32; 3] = [DRIVING_STATUS, NIGHT_MODE, GEAR];
+}
+
 pub const MEDIA_CODEC_PCM: i32 = 1;
 pub const MEDIA_CODEC_H264_BASELINE: i32 = 3;
 pub const MEDIA_CODEC_H265: i32 = 7;
@@ -115,6 +123,15 @@ pub const VIDEO_FPS_30: i32 = 2;
 pub const AV_SETUP_OK: i32 = 2;
 pub const STATUS_OK: i32 = 0;
 pub const BLUETOOTH_PAIRING_NUMERIC_COMPARISON: i32 = 2;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub enum DriverPosition {
+    #[default]
+    Left = 0,
+    Right = 1,
+    Center = 2,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum VideoCodec {

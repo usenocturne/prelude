@@ -682,7 +682,7 @@ impl<D: OverlaySurface> SettingsUi<D> {
                 .unwrap_or_default(),
             Page::Density => vec![
                 Section::plain(vec![Item::DensitySlider, Item::DensityReset])
-                    .footer("CarPlay and Android Auto restart after settings close"),
+                    .footer("Projection restarts when settings close"),
             ],
             Page::Presets if self.staged_presets_enabled => vec![
                 Section::plain(vec![Item::PresetsEnabled]),
@@ -1739,7 +1739,7 @@ impl<D: OverlaySurface> SettingsUi<D> {
                 Trailing::Link(format!("{} dpi", self.staged_dpi), SECONDARY),
             ),
             Item::CarPlayDock => RowView::new(
-                "CarPlay dock",
+                "Dock position",
                 self.option_trailing(item, self.staged_dock.label()),
             ),
             Item::PhoneAudio => {
@@ -2496,18 +2496,38 @@ mod tests {
     }
 
     #[test]
+    fn display_controls_show_only_the_staged_values() {
+        let mut harness = Harness::new();
+        let ui = &mut harness.ui;
+        ui.stage_dpi(160);
+        let density = ui.row_view(Item::Density);
+        assert!(density.detail.is_none());
+        assert!(matches!(density.trailing, Trailing::Link(value, _) if value == "160 dpi"));
+        for dock in CarPlayDock::ALL {
+            ui.staged_dock = dock;
+            let row = ui.row_view(Item::CarPlayDock);
+            assert_eq!(row.label, "Dock position");
+            assert!(row.detail.is_none());
+            assert!(matches!(row.trailing, Trailing::Value(value, _) if value == dock.label()));
+        }
+        ui.enter(Page::Density);
+        assert!(ui.layout().captions.is_empty());
+    }
+
+    #[test]
     fn density_slider_follows_a_horizontal_drag_but_ignores_label_taps() {
         let mut harness = Harness::new();
         harness.ui.enter(Page::Density);
         let original = harness.ui.staged_dpi;
-        let label_y = HEADER_HEIGHT + 42;
+        let slider_top = harness.screen_y(Item::DensitySlider) - SLIDER_ROW_HEIGHT / 2;
+        let label_y = slider_top + 42;
         harness.tap(SLIDER_X + SLIDER_WIDTH, label_y);
         assert_eq!(harness.ui.staged_dpi, original);
         harness.touch(TouchInputPhase::Down, dpi_x(original), label_y);
         harness.touch(TouchInputPhase::Move, SLIDER_X + SLIDER_WIDTH + 40, label_y);
         harness.touch(TouchInputPhase::Up, SLIDER_X + SLIDER_WIDTH + 40, label_y);
         assert_eq!(harness.ui.staged_dpi, MAX_DPI);
-        harness.tap(SLIDER_X, HEADER_HEIGHT + SLIDER_TRACK_OFFSET);
+        harness.tap(SLIDER_X, slider_top + SLIDER_TRACK_OFFSET);
         assert_eq!(harness.ui.staged_dpi, MIN_DPI);
     }
 
@@ -2532,7 +2552,7 @@ mod tests {
     }
 
     #[test]
-    fn carplay_dock_is_picked_in_place_and_restarts_projection_on_close() {
+    fn shared_dock_restarts_projection_on_close() {
         let mut harness = Harness::new();
         harness.focus(Item::CarPlayDock);
         harness.press(KnobInputButton::Select);
@@ -2840,9 +2860,10 @@ mod tests {
         for character in
             "Settings Wireless Display Audio Phones Wi-Fi Auto brightness night mode Screen \
              density Phone audio Keep sound on your phone Equalizer On Off None saved Ch 2.4 5 GHz \
+             Dock position Left Right Bottom \
              Applies when settings close Unable to save apply equalizer Connected Connecting… \
              CarPlay Android Auto · Connect Disconnect Forget this phone Press again to forget \
-             Density dpi Smaller Larger Reset to default CarPlay and Android Auto restart after \
+             Density dpi Smaller Larger Reset to default Projection restarts when settings close \
              Band Channel width MHz ‹ › restarts Wireless is off Enable wireless projection \
              manage change No saved phones you connect wirelessly show up here Neel's \
              Reset flat Preamp +12.0 dB All USB output EQ curve unavailable bypasses 31 63 125 \
@@ -2881,6 +2902,13 @@ mod tests {
         capture(&harness, "settings");
         harness.focus(Item::Density);
         capture(&harness, "settings-scrolled");
+        harness.focus(Item::CarPlayDock);
+        capture(&harness, "dock-position");
+        harness.press(KnobInputButton::Select);
+        harness.turn(2);
+        capture(&harness, "dock-position-editing");
+        harness.turn(-2);
+        harness.press(KnobInputButton::Back);
         harness.focus(Item::PhoneAudio);
         harness.press(KnobInputButton::Select);
         harness.focus(Item::Version);

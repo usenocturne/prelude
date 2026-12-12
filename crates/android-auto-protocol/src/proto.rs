@@ -1,10 +1,10 @@
 use prost::Message;
 
 use crate::{
-    Error, Result,
+    DriverPosition, Error, Result,
     constants::{
         AV_SETUP_OK, BLUETOOTH_PAIRING_NUMERIC_COMPARISON, MAX_PROTO_PAYLOAD, MEDIA_CODEC_PCM,
-        STATUS_OK, VIDEO_FPS_30, VIDEO_FPS_60, VIDEO_RESOLUTION_480P, VideoCodec, channel,
+        STATUS_OK, VIDEO_FPS_30, VIDEO_FPS_60, VIDEO_RESOLUTION_480P, VideoCodec, channel, sensor,
     },
 };
 
@@ -277,6 +277,62 @@ pub(crate) struct SensorRequest {
 }
 
 #[derive(Clone, PartialEq, Message)]
+struct GearData {
+    #[prost(int32, required, tag = "1")]
+    gear: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct NightMode {
+    #[prost(bool, required, tag = "1")]
+    enabled: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct DrivingStatus {
+    #[prost(int32, required, tag = "1")]
+    restrictions: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub(crate) struct SensorBatch {
+    #[prost(message, optional, tag = "8")]
+    gear: Option<GearData>,
+    #[prost(message, optional, tag = "10")]
+    night_mode: Option<NightMode>,
+    #[prost(message, optional, tag = "13")]
+    driving_status: Option<DrivingStatus>,
+}
+
+impl SensorBatch {
+    pub(crate) fn night_mode(enabled: bool) -> Self {
+        Self {
+            night_mode: Some(NightMode { enabled }),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn parked_gear() -> Self {
+        const GEAR_PARK: i32 = 101;
+        Self {
+            gear: Some(GearData { gear: GEAR_PARK }),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn unrestricted() -> Self {
+        Self {
+            driving_status: Some(DrivingStatus { restrictions: 0 }),
+            ..Self::default()
+        }
+    }
+}
+
+// The receiver uses fixed playback settings. Validate the wire format and skip optional hints.
+#[derive(Clone, PartialEq, Message)]
+pub(crate) struct MediaOptions {}
+
+#[derive(Clone, PartialEq, Message)]
 pub(crate) struct AudioFocusRequest {
     #[prost(int32, optional, tag = "1")]
     pub(crate) audio_focus_type: Option<i32>,
@@ -493,9 +549,10 @@ fn validate_video_density(density_dpi: u32) -> Result<()> {
     Ok(())
 }
 
-fn service_discovery_message(
+pub(crate) fn service_discovery_message(
     head_unit_name: &str,
     density_dpi: u32,
+    driver_position: DriverPosition,
     audio_output: bool,
     bluetooth_address: Option<&str>,
     video_codec: VideoCodec,
@@ -547,7 +604,10 @@ fn service_discovery_message(
     let sensor = Service {
         id: i32::from(channel::SENSOR),
         sensor_source_service: Some(SensorSourceService {
-            sensors: vec![Sensor { sensor_type: 13 }, Sensor { sensor_type: 10 }],
+            sensors: sensor::ADVERTISED
+                .into_iter()
+                .map(|sensor_type| Sensor { sensor_type })
+                .collect(),
             location_characterization: None,
         }),
         media_sink_service: None,
@@ -620,7 +680,7 @@ fn service_discovery_message(
 
     ServiceDiscoveryResponse {
         channels,
-        driver_position: Some(0),
+        driver_position: Some(driver_position as i32),
         display_name: Some(head_unit_name.to_owned()),
         probe_for_support: Some(false),
         connection_configuration: Some(ConnectionConfiguration {
@@ -668,6 +728,7 @@ pub fn service_discovery_payload_with_density(
     Ok(service_discovery_message(
         head_unit_name,
         density_dpi,
+        DriverPosition::default(),
         audio_output,
         bluetooth_address,
         video_codec,
@@ -798,6 +859,20 @@ mod tests {
     fn service_discovery_is_fixed_to_the_supported_minimal_profile() {
         let payload = service_discovery_payload("Test Head Unit").expect("SDR payload");
         let response = ServiceDiscoveryResponse::decode(payload.as_slice()).expect("SDR");
+        assert_eq!(response.driver_position, Some(0));
+        let sensors = response
+            .channels
+            .iter()
+            .find_map(|service| service.sensor_source_service.as_ref())
+            .expect("sensors");
+        assert_eq!(
+            sensors
+                .sensors
+                .iter()
+                .map(|entry| entry.sensor_type)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([8, 10, 13])
+        );
         let ids = response
             .channels
             .iter()

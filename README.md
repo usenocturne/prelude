@@ -107,6 +107,13 @@ Drag a band vertically or the preamp horizontally. With the knob, rotate to sele
 
 The equalizer affects all USB DAC output, including music, navigation, calls and assistants, for both CarPlay and Android Auto. **Phone audio bypasses it**, and the microphone is unaffected.
 
+### Dock position
+
+Open **Settings → Display → Dock position** on Prelude and choose **Left** (the default), **Right**, or **Bottom**. Your existing CarPlay dock choice applies to both CarPlay and Android Auto. Closing settings saves a change and restarts projection.
+
+On your phone, leave Android Auto's **Driver seat location** on **Default (set by the vehicle)**. Android Auto uses the driver side to choose left or right and the screen dimensions to choose a side or bottom bar.
+
+
 ### Video while parked (CarPlay)
 
 > [!WARNING]

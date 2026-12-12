@@ -30,8 +30,8 @@ use prelude_android_auto_protocol::{
     VideoCodecChooser,
 };
 use prelude_android_auto_protocol::{
-    Button as ProtocolButton, Command, MediaKey, SessionState, TouchAction, TouchPointer,
-    VideoCodec,
+    Button as ProtocolButton, Command, DriverPosition, MediaKey, SessionState, TouchAction,
+    TouchPointer, VideoCodec,
 };
 use prelude_control::{ImplementationStatus, ProjectionCapabilities};
 use prelude_media::{
@@ -247,6 +247,7 @@ enum RuntimeConnection {
 
 pub struct AndroidAutoRuntime {
     config: AndroidAutoConfig,
+    driver_position: DriverPosition,
     media: MediaConfig,
     state_dir: std::path::PathBuf,
     #[cfg_attr(
@@ -278,6 +279,7 @@ impl fmt::Debug for AndroidAutoRuntime {
         formatter
             .debug_struct("AndroidAutoRuntime")
             .field("enabled", &self.config.enable_live_session)
+            .field("driver_position", &self.driver_position)
             .field("connection", &self.connection)
             .field("retry", &self.retry)
             .field("has_failure", &self.last_failure.is_some())
@@ -366,9 +368,13 @@ impl AndroidAutoRuntime {
                 "android_auto.head_unit_name is too long for the AOAP identity".to_owned(),
             ));
         }
-        let requested_route = requested_audio_route(&config.android_auto, &config.media);
+        let dock = config.airplay.dock;
+        let mut android_auto = config.android_auto.clone();
+        android_auto.ui_density_dpi = dock.android_auto_density_dpi(android_auto.ui_density_dpi);
+        let requested_route = requested_audio_route(&android_auto, &config.media);
         Ok(Self {
-            config: config.android_auto.clone(),
+            config: android_auto,
+            driver_position: dock.android_auto_driver_position(),
             media: config.media.clone(),
             state_dir: config.state_dir.clone(),
             platform: config.platform.clone(),
@@ -634,6 +640,7 @@ impl ProjectionRuntime for AndroidAutoRuntime {
             let worker_shutdown = shutdown.clone();
             let worker_setup_cancellation = setup_cancellation.clone();
             let config = self.config.clone();
+            let driver_position = self.driver_position;
             let media = self.media.clone();
             let platform = self.platform.clone();
             let ambient_light = self.ambient_light.clone();
@@ -677,6 +684,7 @@ impl ProjectionRuntime for AndroidAutoRuntime {
                     run_worker(
                         transport,
                         config,
+                        driver_position,
                         media,
                         platform,
                         ambient_light,
@@ -2997,6 +3005,7 @@ enum WorkerTransport {
 #[cfg(all(target_os = "linux", feature = "linux-media"))]
 struct WorkerContext {
     config: AndroidAutoConfig,
+    driver_position: DriverPosition,
     media_config: MediaConfig,
     ambient_light: AmbientLightState,
     display: Option<LinuxDisplayHandle>,
@@ -3045,6 +3054,7 @@ impl std::os::fd::AsFd for TransportReadiness {
 fn run_worker(
     transport: WorkerTransport,
     config: AndroidAutoConfig,
+    driver_position: DriverPosition,
     media_config: MediaConfig,
     platform: crate::PlatformConfig,
     ambient_light: AmbientLightState,
@@ -3080,6 +3090,7 @@ fn run_worker(
     };
     let context = WorkerContext {
         config,
+        driver_position,
         media_config,
         ambient_light,
         display,
@@ -3343,6 +3354,7 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
 ) -> std::result::Result<(std::result::Result<(), String>, T), String> {
     let WorkerContext {
         config,
+        driver_position,
         media_config,
         ambient_light,
         display,
@@ -3380,6 +3392,7 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
     let session_config = SessionConfig {
         head_unit_name: config.head_unit_name.clone(),
         video_density_dpi: config.ui_density_dpi,
+        driver_position: *driver_position,
         ping_interval: Duration::from_millis(config.ping_interval_ms),
         ping_timeout: *ping_timeout,
         initial_night_mode: ambient_light.night_mode(),
@@ -3464,6 +3477,11 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
                 });
                 match event {
                     Event::PhoneIdentified { phone, video_codec } => {
+                        tracing::info!(
+                            ?driver_position,
+                            density_dpi = config.ui_density_dpi,
+                            "advertised Android Auto display"
+                        );
                         hevc_phone = (video_codec == VideoCodec::H265).then(|| phone_key(&phone));
                     }
                     Event::Connected => {
@@ -3811,6 +3829,32 @@ mod tests {
     use platform_superbird::{DeviceRole, LocalPreset, MonotonicMicros, ResetReason};
 
     use super::*;
+
+    #[test]
+    fn saved_dock_sets_android_auto_layout_without_changing_the_shared_density() {
+        let mut config = DaemonConfig::from_toml(include_str!(
+            "../../../image/meta-prelude/recipes-core/prelude/files/config-dev.toml"
+        ))
+        .expect("live packaged config");
+        for (dock, position, density) in [
+            ("left", DriverPosition::Left, 171),
+            ("right", DriverPosition::Right, 171),
+            ("bottom", DriverPosition::Center, 170),
+        ] {
+            let settings: crate::RuntimeSettings = toml::from_str(&format!(
+                "carplay_dock = \"{dock}\"\nreported_dpi = 170\ndpi_customized = true"
+            ))
+            .expect("saved dock");
+            settings.apply_to_config(&mut config).expect("settings");
+            let runtime = AndroidAutoRuntime::from_config(&config).expect("runtime");
+            assert_eq!(runtime.driver_position, position);
+            assert_eq!(runtime.config.ui_density_dpi, density);
+            assert_eq!(
+                crate::RuntimeSettings::from_config(&config).reported_dpi,
+                170
+            );
+        }
+    }
 
     fn input(timestamp: u64, kind: PlatformInputEventKind) -> PlatformInputEvent {
         PlatformInputEvent {

@@ -6,6 +6,7 @@ use std::{
 use platform_superbird::{
     AccessoryIdentity, AccessoryIdentitySource, AmbientLightConfig, IdentityError,
 };
+use prelude_android_auto_protocol::DriverPosition;
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, PresetBindings, Result};
@@ -469,6 +470,33 @@ pub enum CarPlayDock {
 
 impl CarPlayDock {
     pub const ALL: [Self; 3] = [Self::Left, Self::Right, Self::Bottom];
+
+    pub(crate) fn android_auto_density_dpi(self, requested: u32) -> u32 {
+        // Android Auto 18.3 puts the bar at the bottom for heights of 450–679 dp
+        // on our 800×480 display. Height in dp is floor(480 × 160 / dpi).
+        const BOTTOM_MIN: u32 = 480 * 160 / 680 + 1;
+        const BOTTOM_MAX: u32 = 480 * 160 / 450;
+        match self {
+            Self::Bottom => requested.clamp(BOTTOM_MIN, BOTTOM_MAX),
+            Self::Left | Self::Right => {
+                let lower = requested.min(BOTTOM_MIN - 1);
+                let higher = requested.max(BOTTOM_MAX + 1);
+                if requested - lower < higher - requested {
+                    lower
+                } else {
+                    higher
+                }
+            }
+        }
+    }
+
+    pub const fn android_auto_driver_position(self) -> DriverPosition {
+        match self {
+            Self::Left => DriverPosition::Left,
+            Self::Right => DriverPosition::Right,
+            Self::Bottom => DriverPosition::Center,
+        }
+    }
 
     pub const fn right_hand_drive(self) -> bool {
         matches!(self, Self::Right)
@@ -1186,6 +1214,29 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn dock_uses_the_nearest_compatible_android_auto_density() {
+        for (requested, side, bottom) in [
+            (100, 100, 113),
+            (112, 112, 113),
+            (113, 112, 113),
+            (141, 112, 141),
+            (142, 171, 142),
+            (170, 171, 170),
+            (171, 171, 170),
+            (180, 180, 170),
+            (480, 480, 170),
+        ] {
+            for dock in [CarPlayDock::Left, CarPlayDock::Right] {
+                assert_eq!(dock.android_auto_density_dpi(requested), side);
+            }
+            assert_eq!(
+                CarPlayDock::Bottom.android_auto_density_dpi(requested),
+                bottom
+            );
+        }
     }
 
     #[test]

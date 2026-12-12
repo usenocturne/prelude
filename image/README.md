@@ -2,7 +2,7 @@
 
 This directory is the downstream Yocto image for Spotify Car Thing. It pins
 [`yocto-superbird`](https://github.com/JoeyEamigh/yocto-superbird) at
-`bcba74441aa9e35b3a07cc8f087277e8281a5a46` and adds only the local
+`6c72b0afe0c461f5e14b6256d949737f32d74055` and adds only the local
 `meta-prelude` layer. Files under `sources/` are dependencies and must never
 be edited as part of this project.
 
@@ -324,12 +324,13 @@ uses that policy flag for FAAD2; accepting it does not change the software's
 license. Image builds deploy the package and image license manifests under
 `tmp/deploy/licenses/`.
 
-The direct-OTG topology is hardware-decode-only. The downstream kernel
+The direct-OTG topology uses hardware decoding for H.264 and HEVC video. The downstream kernel
 propagates the firmware error flag to V4L2, repairs stale input accounting,
 recovers unmatched low-latency H.264 output from the oldest queued timestamp,
 and avoids a transient mem2mem `EPOLLERR` before the stateful decoder's first
-source-change event. The image does not install gst-libav or accept FFmpeg's
-OpenEmbedded policy flag.
+source-change event. The image accepts the `commercial_ffmpeg` and
+`commercial_gstreamer1.0-libav` flags for AirPlay audio. The FFmpeg recipe
+limits decoding to AC-3 and E-AC-3.
 
 A flashable ZIP is not by itself a complete redistributable release. Publish
 the corresponding sources, patches, layer metadata, and workspace revision

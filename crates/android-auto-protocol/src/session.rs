@@ -11,25 +11,26 @@ use std::{
 use prost::Message;
 
 use crate::{
-    Error, Result,
+    DriverPosition, Error, Result,
     constants::{
         FLAG_ENCRYPTED, FLAG_ENCRYPTED_CONTROL, FLAG_ENCRYPTED_CONTROL_BASE, FLAG_ENCRYPTED_SIGNAL,
         FLAG_ENCRYPTED_SPECIFIC_BASE, FLAG_PLAINTEXT, FRAME_TYPE_BULK, FRAME_TYPE_FIRST,
         FRAME_TYPE_LAST, FRAME_TYPE_MASK, FRAME_TYPE_MIDDLE, MAX_MIC_BACKLOG, MAX_MIC_PCM,
         MAX_REASSEMBLED_PAYLOAD, MAX_TOUCH_POINTERS, MEDIA_CODEC_PCM, STATUS_OK, VERSION_MAJOR,
-        VERSION_MINOR, VideoCodec, channel, message,
+        VERSION_MINOR, VideoCodec, channel, message, sensor,
     },
     frame::{
         FrameDecoder, MessageAssembler, PhysicalFrame, encode_encrypted_frame, encode_plain_frame,
     },
     proto::{
         Ack, AudioFocusRequest, BatteryStatusNotification, BluetoothAuthenticationResult,
-        BluetoothPairingRequest, ChannelOpenRequest, MicrophoneRequest, MicrophoneResponse, Ping,
-        SensorRequest, ServiceDiscoveryRequest, Setup, ShutdownRequest, Start, TouchPointMessage,
-        VideoFocusNotification, VoiceSessionNotification, ack, auth_complete,
-        bluetooth_authentication, bluetooth_pairing_response, decode, input_key, input_rotary,
-        input_touch, service_discovery_payload_with_density, setup_ok, setup_ok_with_window,
-        status_ok, validate_bluetooth_address, validate_head_unit_name,
+        BluetoothPairingRequest, ChannelOpenRequest, MediaOptions, MicrophoneRequest,
+        MicrophoneResponse, Ping, SensorBatch, SensorRequest, ServiceDiscoveryRequest, Setup,
+        ShutdownRequest, Start, TouchPointMessage, VideoFocusNotification,
+        VoiceSessionNotification, ack, auth_complete, bluetooth_authentication,
+        bluetooth_pairing_response, decode, input_key, input_rotary, input_touch,
+        service_discovery_message, setup_ok, setup_ok_with_window, status_ok,
+        validate_bluetooth_address, validate_head_unit_name,
     },
     tls::{AapTls, split_tls_records},
 };
@@ -88,6 +89,7 @@ impl std::fmt::Debug for VideoCodecChooser {
 pub struct SessionConfig {
     pub head_unit_name: String,
     pub video_density_dpi: u32,
+    pub driver_position: DriverPosition,
     pub read_buffer_size: usize,
     pub pre_running_timeout: Duration,
     pub ping_interval: Duration,
@@ -104,6 +106,7 @@ impl Default for SessionConfig {
         Self {
             head_unit_name: "Prelude".to_owned(),
             video_density_dpi: DEFAULT_VIDEO_DENSITY_DPI,
+            driver_position: DriverPosition::default(),
             read_buffer_size: 128 * 1024,
             pre_running_timeout: Duration::from_secs(30),
             ping_interval: Duration::from_millis(1_500),
@@ -836,7 +839,7 @@ impl<T: Read + Write + Send> Session<T> {
             channel::SENSOR,
             FLAG_ENCRYPTED_SIGNAL,
             message::SENSOR_BATCH,
-            &[0x52, 0x02, 0x08, u8::from(enabled)],
+            &SensorBatch::night_mode(enabled).encode_to_vec(),
         )?;
         self.night_mode = Some(enabled);
         Ok(true)
@@ -1201,6 +1204,19 @@ impl<T: Read + Write + Send> Session<T> {
             )?;
             return Ok(Vec::new());
         }
+        if message_id == message::MEDIA_OPTIONS
+            && matches!(
+                channel_id,
+                channel::VIDEO
+                    | channel::MEDIA_AUDIO
+                    | channel::GUIDANCE_AUDIO
+                    | channel::SYSTEM_AUDIO
+            )
+            && self.advertises(channel_id)
+        {
+            decode::<MediaOptions>("media options", payload)?;
+            return Ok(Vec::new());
+        }
         match channel_id {
             channel::SENSOR => self.handle_sensor(message_id, payload),
             channel::VIDEO => self.handle_video(message_id, payload),
@@ -1255,13 +1271,15 @@ impl<T: Read + Write + Send> Session<T> {
                     channel::CONTROL,
                     FLAG_ENCRYPTED_SIGNAL,
                     message::SERVICE_DISCOVERY_RESPONSE,
-                    &service_discovery_payload_with_density(
+                    &service_discovery_message(
                         &self.config.head_unit_name,
                         self.config.video_density_dpi,
+                        self.config.driver_position,
                         self.config.audio_output,
                         self.config.bluetooth_address.as_deref(),
                         self.video_codec,
-                    )?,
+                    )
+                    .encode_to_vec(),
                 )?;
                 self.state = SessionState::ChannelSetup;
                 self.send_ping(now)?;
@@ -1457,30 +1475,32 @@ impl<T: Read + Write + Send> Session<T> {
         let sensor_type = request.sensor_type.ok_or(Error::InvalidMessage(
             "sensor start request omits its sensor type",
         ))?;
-        if !matches!(sensor_type, 10 | 13) {
-            return Err(Error::InvalidMessage(
-                "phone requested an unadvertised sensor",
-            ));
-        }
+        let initial = match sensor_type {
+            sensor::DRIVING_STATUS => SensorBatch::unrestricted(),
+            sensor::GEAR => SensorBatch::parked_gear(),
+            sensor::NIGHT_MODE => {
+                let enabled = *self
+                    .night_mode
+                    .get_or_insert(self.config.initial_night_mode);
+                SensorBatch::night_mode(enabled)
+            }
+            _ => {
+                return Err(Error::InvalidMessage(
+                    "phone requested an unadvertised sensor",
+                ));
+            }
+        };
         self.send_encrypted(
             channel::SENSOR,
             FLAG_ENCRYPTED_SIGNAL,
             message::SENSOR_START_RESPONSE,
             &status_ok(),
         )?;
-        let initial = match sensor_type {
-            13 => [0x6a, 0x02, 0x08, 0x00],
-            10 => [0x52, 0x02, 0x08, u8::from(self.config.initial_night_mode)],
-            _ => unreachable!("sensor type was validated"),
-        };
-        if sensor_type == 10 {
-            self.night_mode = Some(self.config.initial_night_mode);
-        }
         self.send_encrypted(
             channel::SENSOR,
             FLAG_ENCRYPTED_SIGNAL,
             message::SENSOR_BATCH,
-            &initial,
+            &initial.encode_to_vec(),
         )?;
         Ok(Vec::new())
     }
@@ -2717,6 +2737,47 @@ mod tests {
     }
 
     #[test]
+    fn discovery_reports_driver_position_and_density_without_reserving_screen_space() {
+        for (position, wire, density) in [
+            (DriverPosition::Left, 0, 171),
+            (DriverPosition::Center, 2, 170),
+            (DriverPosition::Right, 1, 171),
+        ] {
+            let (mut session, mut phone, now) = secure_session();
+            session.config.driver_position = position;
+            session.config.video_density_dpi = density;
+            let request =
+                phone.encrypted_frames(channel::CONTROL, message::SERVICE_DISCOVERY_REQUEST, &[]);
+            session.ingest_at(&request, now).expect("discovery");
+            let (_, _, payload) = drain_hu_messages(&mut session, &mut phone)
+                .into_iter()
+                .find(|(_, id, _)| *id == message::SERVICE_DISCOVERY_RESPONSE)
+                .expect("discovery response");
+            let response: crate::proto::ServiceDiscoveryResponse =
+                decode("discovery response", &payload).expect("decode");
+            assert_eq!(response.driver_position, Some(wire));
+            let video = response
+                .channels
+                .iter()
+                .find(|service| service.id == i32::from(channel::VIDEO))
+                .and_then(|service| service.media_sink_service.as_ref())
+                .expect("video");
+            assert_eq!(video.video_configs.len(), 2);
+            for config in &video.video_configs {
+                assert_eq!(config.density, Some(density));
+                let ui = config.ui_config.as_ref().expect("UI");
+                for insets in [&ui.margins, &ui.content_insets, &ui.stable_content_insets] {
+                    let insets = insets.as_ref().expect("insets");
+                    assert_eq!(
+                        [insets.top, insets.bottom, insets.left, insets.right],
+                        [Some(0); 4]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn service_discovery_and_channel_open_use_control_channel() {
         let (mut session, mut phone, now) = discovered_session();
         let messages = drain_hu_messages(&mut session, &mut phone);
@@ -2912,6 +2973,31 @@ mod tests {
             ..SessionConfig::default()
         };
         assert!(Session::new(MemoryTransport::default(), config).is_err());
+    }
+
+    #[test]
+    fn each_subscription_reports_park_and_unrestricted_driving_status() {
+        let (mut session, mut phone, now) = running_session();
+        for (sensor, expected) in [(13, [0x6a, 2, 8, 0]), (8, [0x42, 2, 8, 101])].repeat(2) {
+            let request = phone.encrypted_frames(
+                channel::SENSOR,
+                message::SENSOR_START_REQUEST,
+                &[0x08, sensor],
+            );
+            session.ingest_at(&request, now).expect("sensor start");
+            assert_eq!(
+                drain_hu_messages(&mut session, &mut phone),
+                [
+                    (channel::SENSOR, message::SENSOR_START_RESPONSE, status_ok()),
+                    (channel::SENSOR, message::SENSOR_BATCH, expected.to_vec()),
+                ]
+            );
+        }
+        assert_eq!(session.night_mode(), None);
+        let unadvertised =
+            phone.encrypted_frames(channel::SENSOR, message::SENSOR_START_REQUEST, &[0x08, 3]);
+        assert!(session.ingest_at(&unadvertised, now).is_err());
+        assert!(drain_hu_messages(&mut session, &mut phone).is_empty());
     }
 
     #[test]
@@ -3117,6 +3203,44 @@ mod tests {
         ));
         let (result, _, _) = video_setup(VideoCodec::H264, MEDIA_CODEC_H264_BASELINE);
         assert_eq!(result.expect("H.264 setup"), [Event::Connected]);
+    }
+
+    #[test]
+    fn media_options_are_optional_and_only_accepted_on_playback_channels() {
+        let (mut session, mut phone, now) = running_session();
+        for channel in [
+            channel::VIDEO,
+            channel::MEDIA_AUDIO,
+            channel::GUIDANCE_AUDIO,
+            channel::SYSTEM_AUDIO,
+        ] {
+            let options =
+                phone.encrypted_frames(channel, message::MEDIA_OPTIONS, &[0x10, 1, 0x38, 8]);
+            assert!(
+                session
+                    .ingest_at(&options, now)
+                    .expect("playback options")
+                    .is_empty()
+            );
+        }
+        assert!(drain_hu_messages(&mut session, &mut phone).is_empty());
+        assert_eq!(session.state(), SessionState::Running);
+        assert!(
+            session
+                .handle_message(channel::VIDEO, message::MEDIA_OPTIONS, &[0x0a, 3], now)
+                .is_err()
+        );
+        assert!(
+            session
+                .handle_message(channel::INPUT, message::MEDIA_OPTIONS, &[], now)
+                .is_err()
+        );
+        session.config.audio_output = false;
+        assert!(
+            session
+                .handle_message(channel::MEDIA_AUDIO, message::MEDIA_OPTIONS, &[], now)
+                .is_err()
+        );
     }
 
     #[test]
