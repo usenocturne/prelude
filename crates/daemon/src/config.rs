@@ -938,12 +938,15 @@ impl DaemonConfig {
                 )));
             }
         }
-        for (name, path) in [("setup_code_file", self.airplay.setup_code_file.as_deref())] {
-            if path.is_some_and(|path| !path.is_absolute()) {
-                return Err(Error::Config(format!(
-                    "airplay.{name} must be an absolute path"
-                )));
-            }
+        if self
+            .airplay
+            .setup_code_file
+            .as_deref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(Error::Config(
+                "airplay.setup_code_file must be an absolute path".into(),
+            ));
         }
         if self.airplay.enable_live_receiver {
             if !carplay_enabled || !self.iap2.enable_live_session {
