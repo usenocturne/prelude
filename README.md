@@ -32,21 +32,29 @@
 ### Requirements
 
 - Terbium driver is required on Windows: `irm https://driver.terbium.app/get | iex` (Powershell)
-- A USB OTG adapter and USB hub is required to use this.
 
-#### Preferred Hardware
+#### Hardware
 
-We recommend [this 3-in-1 USB-C adapter](https://www.amazon.com/Adapter-Headphone-Splitter-Charging-Compatible/dp/B0G1MJ5YPC) for most setups. It provides USB-C power input, a USB-A data port for your phone or Wi-Fi adapter, and a 3.5 mm output for your car stereo’s AUX input. 
+This is the setup we recommend:
 
-A USB Wi-Fi adapter is required if you would like to use Wireless CarPlay/Android Auto. Any adapter with Linux support and Access Point mode should work. We recommend [this adapter](https://www.amazon.com/dp/B07PB1X4CN).
+| Part | Recommended | Notes |
+|---|---|---|
+| USB OTG adapter | [USB-C OTG adapter](https://www.amazon.com/dp/B08KPD5S82) | Plugs into the Car Thing. Power goes into its USB-C port and the hub into its USB-A port. |
+| USB hub | Any standard USB hub | Connects your phone, Wi-Fi adapter, and DAC. |
+| USB Wi-Fi adapter | [TP-Link USB Wi-Fi adapter](https://www.amazon.com/dp/B07PB1X4CN) | Only needed for wireless CarPlay/Android Auto. Any adapter with Linux support and Access Point mode should work. |
+| USB DAC | [Apple USB-C to 3.5 mm Headphone Jack Adapter](https://www.amazon.com/Apple-USB-C-Headphone-Jack-Adapter/dp/B0D7FF5Y3X) | Only needed if your hub does not have audio out. Pair it with a USB-C to USB-A adapter if your hub only has USB-A ports. |
 
-#### Tested Alternatives
 
-- **[Anker USB hub](https://www.amazon.com/dp/B0BQLLB61B)** if you want multiple USB ports in a hub that connects directly to the Car Thing. 
-- **[USB OTG adapter](https://www.amazon.com/dp/B08KPD5S82) + any USB hub** if you already have a USB hub or want to pick your own.
-- **[Apple USB-C to AUX Adapter](https://www.amazon.com/Apple-USB-C-Headphone-Jack-Adapter/dp/B0D7FF5Y3X)** Add this as a USB DAC if your hub does not have one.
-  - You may also enable **phone audio** in Prelude settings to play audio from your phone's speakers or bluetooth connection to bypass the DAC requirement.
+Users have also had success with these alternatives:
 
+| Alternative | Replaces | Notes |
+|---|---|---|
+| [Anker USB hub](https://www.amazon.com/dp/B0BQLLB61B) | USB OTG adapter and USB hub | Plugs directly into the Car Thing. |
+| [3-in-1 USB-C adapter](https://www.amazon.com/dp/B0G1MJ5YPC) | USB OTG adapter, USB hub, and USB DAC | Plugs directly into the Car Thing. Has USB-C power input, 3.5 mm audio out, and one USB-A port for your phone or a Wi-Fi adapter. |
+
+Other USB hubs may support USB OTG on their own, but your mileage may vary.
+
+If you don't want to use a DAC, turn on **Phone audio** in settings to keep sound on your phone (speaker, Bluetooth, etc.).
 
 ### Flashing
 
