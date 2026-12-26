@@ -246,10 +246,10 @@ fn align_to_remainder(bytes: &mut Vec<u8>, divisor: usize, remainder: usize) {
     bytes.resize(bytes.len() + padding, 0);
 }
 
-pub trait TapEndpoint: std::fmt::Debug + Send {
+pub trait TapEndpoint: std::fmt::Debug + Send + Sync {
     fn interface_name(&self) -> &str;
-    fn receive(&mut self, timeout: std::time::Duration) -> std::io::Result<Option<NcmFrame>>;
-    fn transmit(&mut self, frame: &NcmFrame) -> std::io::Result<()>;
+    fn receive(&self, timeout: std::time::Duration) -> std::io::Result<Option<NcmFrame>>;
+    fn transmit(&self, frame: &NcmFrame) -> std::io::Result<()>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

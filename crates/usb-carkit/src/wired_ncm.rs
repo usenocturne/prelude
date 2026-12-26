@@ -5,13 +5,15 @@ use std::{
     fmt, fs, io,
     net::Ipv6Addr,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
     time::Duration,
 };
 
 #[cfg(target_os = "linux")]
 use std::{
     process::{Command, Stdio},
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::Instant,
 };
 
@@ -49,6 +51,8 @@ const SET_NTB_FORMAT: u8 = 0x84;
 const SET_NTB_INPUT_SIZE: u8 = 0x86;
 #[cfg(target_os = "linux")]
 const SET_CRC_MODE: u8 = 0x8a;
+const NOTIFY_NETWORK_CONNECTION: u8 = 0x00;
+const CDC_NOTIFICATION_LENGTH: usize = 8;
 const NTB_PARAMETERS_LENGTH: usize = 28;
 const NTB16_SUPPORTED: u16 = 1 << 0;
 const NTB32_SUPPORTED: u16 = 1 << 1;
@@ -70,6 +74,7 @@ pub struct WiredNcmConfig {
     pub if_inet6_path: PathBuf,
     pub tap_name: String,
     pub kernel_bind_wait_timeout: Duration,
+    pub kernel_carrier_wait_timeout: Duration,
     pub link_wait_timeout: Duration,
     pub poll_interval: Duration,
     pub usb_transfer_timeout: Duration,
@@ -85,9 +90,10 @@ impl Default for WiredNcmConfig {
             if_inet6_path: PathBuf::from("/proc/net/if_inet6"),
             tap_name: "cpusb0".to_owned(),
             kernel_bind_wait_timeout: Duration::from_secs(2),
+            kernel_carrier_wait_timeout: Duration::from_secs(2),
             link_wait_timeout: Duration::from_secs(20),
             poll_interval: Duration::from_millis(100),
-            usb_transfer_timeout: Duration::from_millis(100),
+            usb_transfer_timeout: Duration::from_secs(1),
             usb_write_timeout: Duration::from_secs(2),
             command_timeout: Duration::from_secs(3),
         }
@@ -106,6 +112,7 @@ impl WiredNcmConfig {
         }
         validate_interface_name(&self.tap_name)?;
         if self.kernel_bind_wait_timeout.is_zero()
+            || self.kernel_carrier_wait_timeout.is_zero()
             || self.link_wait_timeout.is_zero()
             || self.poll_interval.is_zero()
             || self.usb_transfer_timeout.is_zero()
@@ -555,49 +562,155 @@ fn read_kernel_mac(net_class: &Path, interface: &str) -> Result<[u8; 6]> {
     parse_kernel_mac(&read_trimmed(&net_class.join(interface).join("address"))?)
 }
 
-trait NcmUsbTransport: fmt::Debug + Send + 'static {
+trait NcmUsbTransport: fmt::Debug + Send + Sync + 'static {
     fn input_maximum_size(&self) -> usize;
     fn output_parameters(&self) -> NtbParameters;
-    fn read_ntb(&mut self, bytes: &mut [u8], timeout: Duration) -> Result<Option<usize>>;
-    fn write_ntb(&mut self, bytes: &[u8], timeout: Duration) -> Result<()>;
+    fn status_endpoint(&self) -> Option<StatusEndpoint>;
+    fn read_ntb(&self, bytes: &mut [u8], timeout: Duration) -> Result<Option<usize>>;
+    fn write_ntb(&self, bytes: &[u8], timeout: Duration) -> Result<()>;
+    fn read_status(
+        &self,
+        endpoint: StatusEndpoint,
+        bytes: &mut [u8],
+        timeout: Duration,
+    ) -> Result<Option<usize>>;
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BridgeTimeouts {
+    usb_read: Duration,
+    usb_write: Duration,
+    tap_poll: Duration,
 }
 
 fn run_bridge<U: NcmUsbTransport, T: TapEndpoint>(
-    mut usb: U,
-    mut tap: T,
+    usb: U,
+    tap: T,
     cancellation: &CancellationToken,
-    read_timeout: Duration,
-    write_timeout: Duration,
+    timeouts: BridgeTimeouts,
 ) -> Result<()> {
-    let mut input = vec![0_u8; usb.input_maximum_size()];
-    let mut encoder = Ntb16Encoder::new(usb.output_parameters())?;
-    loop {
-        if cancellation.is_cancelled() {
-            return Ok(());
+    let encoder = Ntb16Encoder::new(usb.output_parameters())?;
+    let stopped = AtomicBool::new(false);
+    let running = &|| !cancellation.is_cancelled() && !stopped.load(Ordering::Acquire);
+    let (usb, tap) = (&usb, &tap);
+    thread::scope(|scope| {
+        if let Some(endpoint) = usb.status_endpoint() {
+            thread::Builder::new()
+                .name("prelude-ncm-st".to_owned())
+                .spawn_scoped(scope, move || {
+                    if let Err(error) = watch_link_status(usb, endpoint, running, timeouts.usb_read)
+                    {
+                        tracing::warn!(%error, "stopped reading the iPhone network link status");
+                    }
+                })
+                .map_err(|source| Error::io("starting the NCM status reader", source))?;
         }
-        if let Some(length) = usb.read_ntb(&mut input, read_timeout)? {
-            if length == 0 || length > input.len() {
-                return Err(Error::InvalidNtb(
-                    "USB NCM read returned an invalid length".to_owned(),
-                ));
-            }
-            let ntb = Ntb16::parse(&input[..length])?;
-            for frame in ntb.frames {
-                tap.transmit(&frame)
-                    .map_err(|source| Error::io("writing an NCM frame to TAP", source))?;
-            }
-        }
-        if let Some(frame) = tap
-            .receive(Duration::ZERO)
-            .map_err(|source| Error::io("reading an Ethernet frame from TAP", source))?
+        let sender = thread::Builder::new()
+            .name("prelude-ncm-tx".to_owned())
+            .spawn_scoped(scope, || {
+                let result = send_frames(usb, tap, encoder, running, timeouts);
+                stopped.store(true, Ordering::Release);
+                result
+            })
+            .map_err(|source| {
+                stopped.store(true, Ordering::Release);
+                Error::io("starting the NCM sender", source)
+            })?;
+        let received = receive_frames(usb, tap, running, timeouts.usb_read);
+        stopped.store(true, Ordering::Release);
+        let sent = sender
+            .join()
+            .map_err(|_| Error::Ncm("userspace NCM sender panicked".to_owned()))?;
+        received.and(sent)
+    })
+}
+
+fn watch_link_status<U: NcmUsbTransport>(
+    usb: &U,
+    endpoint: StatusEndpoint,
+    running: &impl Fn() -> bool,
+    timeout: Duration,
+) -> Result<()> {
+    let mut bytes = vec![0_u8; endpoint.packet_size];
+    while running() {
+        if let Some(length) = usb.read_status(endpoint, &mut bytes, timeout)?
+            && let Some(connected) = parse_link_notification(&bytes[..length])
         {
-            let ntb = encoder.encode(&[frame])?;
-            match usb.write_ntb(&ntb, write_timeout) {
-                Ok(()) | Err(Error::Usb(rusb::Error::Timeout)) => {}
-                Err(error) => return Err(error),
-            }
+            tracing::info!(connected, "the iPhone reported its network link");
         }
     }
+    Ok(())
+}
+
+fn parse_link_notification(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < CDC_NOTIFICATION_LENGTH || bytes[1] != NOTIFY_NETWORK_CONNECTION {
+        return None;
+    }
+    Some(u16::from_le_bytes([bytes[2], bytes[3]]) != 0)
+}
+
+fn receive_frames<U: NcmUsbTransport, T: TapEndpoint>(
+    usb: &U,
+    tap: &T,
+    running: &impl Fn() -> bool,
+    timeout: Duration,
+) -> Result<()> {
+    let mut input = vec![0_u8; usb.input_maximum_size()];
+    while running() {
+        let length = match usb.read_ntb(&mut input, timeout)? {
+            None | Some(0) => continue,
+            Some(length) => length,
+        };
+        let block = input.get(..length).ok_or_else(|| {
+            Error::InvalidNtb("USB NCM read returned an invalid length".to_owned())
+        })?;
+        for frame in Ntb16::parse(block)?.frames {
+            tap.transmit(&frame)
+                .map_err(|source| Error::io("writing an NCM frame to TAP", source))?;
+        }
+    }
+    Ok(())
+}
+
+fn send_frames<U: NcmUsbTransport, T: TapEndpoint>(
+    usb: &U,
+    tap: &T,
+    mut encoder: Ntb16Encoder,
+    running: &impl Fn() -> bool,
+    timeouts: BridgeTimeouts,
+) -> Result<()> {
+    let mut accepted = false;
+    let mut dropped = 0_u32;
+    while running() {
+        let Some(frame) = tap
+            .receive(timeouts.tap_poll)
+            .map_err(|source| Error::io("reading an Ethernet frame from TAP", source))?
+        else {
+            continue;
+        };
+        let ntb = encoder.encode(&[frame])?;
+        match usb.write_ntb(&ntb, timeouts.usb_write) {
+            Ok(()) if !accepted => {
+                accepted = true;
+                tracing::info!(dropped, "the iPhone accepted its first network frame");
+            }
+            Ok(()) => {}
+            Err(Error::Usb(rusb::Error::Timeout)) => {
+                dropped = dropped.saturating_add(1);
+                if dropped.is_power_of_two() {
+                    tracing::warn!(dropped, "the iPhone is not accepting network frames");
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatusEndpoint {
+    address: u8,
+    packet_size: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,6 +720,8 @@ struct NcmDescriptorSet {
     data_alternate: u8,
     bulk_in: u8,
     bulk_out: u8,
+    bulk_out_packet_size: usize,
+    status: Option<StatusEndpoint>,
     mac_index: u8,
     network_capabilities: u8,
 }
@@ -702,6 +817,17 @@ fn discover_ncm_descriptors(configuration: &rusb::ConfigDescriptor) -> Result<Nc
                     "NCM control interface has no NCM functional descriptor".to_owned(),
                 )
             })?;
+            let status = control
+                .endpoint_descriptors()
+                .find(|endpoint| {
+                    endpoint.transfer_type() == TransferType::Interrupt
+                        && endpoint.direction() == Direction::In
+                        && endpoint.max_packet_size() > 0
+                })
+                .map(|endpoint| StatusEndpoint {
+                    address: endpoint.address(),
+                    packet_size: usize::from(endpoint.max_packet_size()),
+                });
             let data_number = slaves[0];
             let data = configuration
                 .interfaces()
@@ -715,6 +841,7 @@ fn discover_ncm_descriptors(configuration: &rusb::ConfigDescriptor) -> Result<Nc
                 }
                 let mut bulk_in = None;
                 let mut bulk_out = None;
+                let mut bulk_out_packet_size = 0;
                 for endpoint in alternate.endpoint_descriptors() {
                     if endpoint.transfer_type() != TransferType::Bulk {
                         continue;
@@ -730,7 +857,10 @@ fn discover_ncm_descriptors(configuration: &rusb::ConfigDescriptor) -> Result<Nc
                                 "NCM data interface has multiple bulk OUT endpoints".to_owned(),
                             ));
                         }
-                        _ => {}
+                        Direction::Out => {
+                            bulk_out_packet_size = usize::from(endpoint.max_packet_size());
+                        }
+                        Direction::In => {}
                     }
                 }
                 if let (Some(bulk_in), Some(bulk_out)) = (bulk_in, bulk_out) {
@@ -740,6 +870,8 @@ fn discover_ncm_descriptors(configuration: &rusb::ConfigDescriptor) -> Result<Nc
                         data_alternate: 1,
                         bulk_in,
                         bulk_out,
+                        bulk_out_packet_size,
+                        status,
                         mac_index,
                         network_capabilities,
                     });
@@ -828,12 +960,7 @@ impl RusbNcmTransport {
         for interface in [descriptors.control_interface, descriptors.data_interface] {
             match handle.kernel_driver_active(interface) {
                 Ok(false) => {}
-                Ok(true) => {
-                    return Err(Error::NotReady {
-                        component: "userspace NCM",
-                        state: "kernel_driver_bound",
-                    });
-                }
+                Ok(true) => handle.detach_kernel_driver(interface)?,
                 Err(error) => return Err(Error::Usb(error)),
             }
         }
@@ -969,7 +1096,24 @@ impl NcmUsbTransport for RusbNcmTransport {
         self.output_parameters
     }
 
-    fn read_ntb(&mut self, bytes: &mut [u8], timeout: Duration) -> Result<Option<usize>> {
+    fn status_endpoint(&self) -> Option<StatusEndpoint> {
+        self.descriptors.status
+    }
+
+    fn read_status(
+        &self,
+        endpoint: StatusEndpoint,
+        bytes: &mut [u8],
+        timeout: Duration,
+    ) -> Result<Option<usize>> {
+        match self.handle.read_interrupt(endpoint.address, bytes, timeout) {
+            Ok(length) => Ok(Some(length)),
+            Err(rusb::Error::Timeout) => Ok(None),
+            Err(error) => Err(Error::Usb(error)),
+        }
+    }
+
+    fn read_ntb(&self, bytes: &mut [u8], timeout: Duration) -> Result<Option<usize>> {
         match self
             .handle
             .read_bulk(self.descriptors.bulk_in, bytes, timeout)
@@ -980,15 +1124,25 @@ impl NcmUsbTransport for RusbNcmTransport {
         }
     }
 
-    fn write_ntb(&mut self, bytes: &[u8], timeout: Duration) -> Result<()> {
+    fn write_ntb(&self, bytes: &[u8], timeout: Duration) -> Result<()> {
         let written = self
             .handle
             .write_bulk(self.descriptors.bulk_out, bytes, timeout)?;
         if written != bytes.len() {
             return Err(Error::Ncm("short USB NCM bulk write".to_owned()));
         }
+        if bytes.len() < self.output_parameters.maximum_size
+            && needs_zero_length_packet(bytes.len(), self.descriptors.bulk_out_packet_size)
+        {
+            self.handle
+                .write_bulk(self.descriptors.bulk_out, &[], timeout)?;
+        }
         Ok(())
     }
+}
+
+fn needs_zero_length_packet(length: usize, packet_size: usize) -> bool {
+    packet_size != 0 && length % packet_size == 0
 }
 
 #[cfg(target_os = "linux")]
@@ -1033,7 +1187,7 @@ impl TapEndpoint for LinuxTap {
         &self.interface_name
     }
 
-    fn receive(&mut self, timeout: Duration) -> io::Result<Option<NcmFrame>> {
+    fn receive(&self, timeout: Duration) -> io::Result<Option<NcmFrame>> {
         let mut bytes = vec![0_u8; usize::from(u16::MAX)];
         match self.device.recv_timeout(&mut bytes, timeout) {
             Ok(0) => Ok(None),
@@ -1048,7 +1202,7 @@ impl TapEndpoint for LinuxTap {
         }
     }
 
-    fn transmit(&mut self, frame: &NcmFrame) -> io::Result<()> {
+    fn transmit(&self, frame: &NcmFrame) -> io::Result<()> {
         let written = self.device.send(frame.as_bytes())?;
         if written != frame.as_bytes().len() {
             return Err(io::Error::new(
@@ -1139,6 +1293,26 @@ fn interface_is_up(net_class: &Path, interface: &str) -> Result<bool> {
     let flags = u32::from_str_radix(flags, 16)
         .map_err(|_| Error::Ncm("network interface flags are malformed".to_owned()))?;
     Ok(flags & 1 != 0)
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_carrier(
+    config: &WiredNcmConfig,
+    interface: &str,
+    cancellation: &CancellationToken,
+) -> Result<bool> {
+    let carrier = config.sysfs_net_class.join(interface).join("carrier");
+    let deadline = Instant::now() + config.kernel_carrier_wait_timeout;
+    loop {
+        cancellation.check("waiting for the iPhone network link")?;
+        if fs::read_to_string(&carrier).is_ok_and(|value| value.trim() == "1") {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        thread::sleep(config.poll_interval);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1260,22 +1434,27 @@ impl WiredNcm {
             if !was_up {
                 set_link_up(&kernel.name, config.command_timeout)?;
             }
-            let link_local = match wait_for_link_local(&config, &kernel.name, &cancellation) {
-                Ok(address) => Some(address),
-                Err(error) => {
-                    if !was_up {
-                        let _ = set_link_down(&kernel.name, config.command_timeout);
+            let link_local =
+                match wait_for_carrier(&config, &kernel.name, &cancellation).and_then(|carrier| {
+                    carrier
+                        .then(|| wait_for_link_local(&config, &kernel.name, &cancellation))
+                        .transpose()
+                }) {
+                    Ok(address) => address,
+                    Err(error) => {
+                        if !was_up {
+                            let _ = set_link_down(&kernel.name, config.command_timeout);
+                        }
+                        match error {
+                            Error::NotReady {
+                                component: "wired NCM interface",
+                                state: "selected_network_interface_disappeared",
+                            } => {}
+                            other => return Err(other),
+                        }
+                        None
                     }
-                    match error {
-                        Error::NotReady {
-                            component: "wired NCM interface",
-                            state: "selected_network_interface_disappeared",
-                        } => {}
-                        other => return Err(other),
-                    }
-                    None
-                }
-            };
+                };
             if let Some(link_local) = link_local {
                 let mac_address = match read_kernel_mac(&config.sysfs_net_class, &kernel.name) {
                     Ok(mac_address) => mac_address,
@@ -1301,6 +1480,7 @@ impl WiredNcm {
             }
         }
 
+        tracing::info!("the kernel driver has no iPhone network link; bridging it in userspace");
         let (usb, host_mac) =
             RusbNcmTransport::open(candidate, &association, config.usb_transfer_timeout)?;
         if usb.descriptors != expected_descriptors {
@@ -1316,11 +1496,14 @@ impl WiredNcm {
         let tap = LinuxTap::create(&config.tap_name)?;
         set_tap_mac_and_up(&config.tap_name, host_mac, config.command_timeout)?;
         let worker_cancellation = cancellation.clone();
-        let read_timeout = config.usb_transfer_timeout;
-        let write_timeout = config.usb_write_timeout;
+        let timeouts = BridgeTimeouts {
+            usb_read: config.usb_transfer_timeout,
+            usb_write: config.usb_write_timeout,
+            tap_poll: config.poll_interval,
+        };
         let worker = thread::Builder::new()
             .name("prelude-ncm".to_owned())
-            .spawn(move || run_bridge(usb, tap, &worker_cancellation, read_timeout, write_timeout))
+            .spawn(move || run_bridge(usb, tap, &worker_cancellation, timeouts))
             .map_err(|source| Error::io("starting the userspace NCM bridge", source))?;
         let mut session = UserspaceNcmSession {
             interface_name: config.tap_name.clone(),
@@ -1443,6 +1626,8 @@ mod tests {
             data_alternate: 1,
             bulk_in: 0x88,
             bulk_out: 0x06,
+            bulk_out_packet_size: 512,
+            status: None,
             mac_index: 19,
             network_capabilities: NCM_CAPABILITY_ETHERNET_FILTER,
         }
@@ -1607,10 +1792,12 @@ mod tests {
 
     #[derive(Debug)]
     struct FakeUsb {
-        reads: VecDeque<Option<Vec<u8>>>,
+        reads: Mutex<VecDeque<Option<Vec<u8>>>>,
+        reads_wait_for_write: bool,
+        statuses: Mutex<VecDeque<Vec<u8>>>,
         writes: Arc<Mutex<Vec<Vec<u8>>>>,
         write_timeouts: Arc<Mutex<Vec<Duration>>>,
-        timeout_next_write: bool,
+        timeout_next_write: AtomicBool,
         drops: Arc<AtomicUsize>,
     }
 
@@ -1629,8 +1816,33 @@ mod tests {
             NtbParameters::default()
         }
 
-        fn read_ntb(&mut self, bytes: &mut [u8], _timeout: Duration) -> Result<Option<usize>> {
-            match self.reads.pop_front().unwrap_or(None) {
+        fn status_endpoint(&self) -> Option<StatusEndpoint> {
+            Some(StatusEndpoint {
+                address: 0x81,
+                packet_size: 16,
+            })
+        }
+
+        fn read_status(
+            &self,
+            _endpoint: StatusEndpoint,
+            bytes: &mut [u8],
+            timeout: Duration,
+        ) -> Result<Option<usize>> {
+            let Some(status) = self.statuses.lock().expect("statuses").pop_front() else {
+                thread::sleep(timeout);
+                return Ok(None);
+            };
+            bytes[..status.len()].copy_from_slice(&status);
+            Ok(Some(status.len()))
+        }
+
+        fn read_ntb(&self, bytes: &mut [u8], timeout: Duration) -> Result<Option<usize>> {
+            if self.reads_wait_for_write && self.writes.lock().expect("writes").is_empty() {
+                thread::sleep(timeout);
+                return Ok(None);
+            }
+            match self.reads.lock().expect("reads").pop_front().flatten() {
                 Some(block) => {
                     bytes[..block.len()].copy_from_slice(&block);
                     Ok(Some(block.len()))
@@ -1639,23 +1851,33 @@ mod tests {
             }
         }
 
-        fn write_ntb(&mut self, bytes: &[u8], timeout: Duration) -> Result<()> {
+        fn write_ntb(&self, bytes: &[u8], timeout: Duration) -> Result<()> {
+            if !self.statuses.lock().expect("statuses").is_empty() {
+                return Err(Error::Usb(rusb::Error::Timeout));
+            }
             self.writes.lock().expect("writes").push(bytes.to_vec());
             self.write_timeouts
                 .lock()
                 .expect("write timeouts")
                 .push(timeout);
-            if self.timeout_next_write {
-                self.timeout_next_write = false;
+            if self.timeout_next_write.swap(false, Ordering::AcqRel) {
                 return Err(Error::Usb(rusb::Error::Timeout));
             }
             Ok(())
         }
     }
 
+    fn test_timeouts() -> BridgeTimeouts {
+        BridgeTimeouts {
+            usb_read: Duration::from_millis(1),
+            usb_write: Duration::from_secs(2),
+            tap_poll: Duration::from_millis(1),
+        }
+    }
+
     #[derive(Debug)]
     struct FakeTap {
-        receives: VecDeque<NcmFrame>,
+        receives: Mutex<VecDeque<NcmFrame>>,
         transmitted: Arc<Mutex<Vec<NcmFrame>>>,
         cancel_after_transmit: CancellationToken,
         drops: Arc<AtomicUsize>,
@@ -1672,11 +1894,15 @@ mod tests {
             "fake0"
         }
 
-        fn receive(&mut self, _timeout: Duration) -> io::Result<Option<NcmFrame>> {
-            Ok(self.receives.pop_front())
+        fn receive(&self, timeout: Duration) -> io::Result<Option<NcmFrame>> {
+            let frame = self.receives.lock().expect("receives").pop_front();
+            if frame.is_none() {
+                thread::sleep(timeout);
+            }
+            Ok(frame)
         }
 
-        fn transmit(&mut self, frame: &NcmFrame) -> io::Result<()> {
+        fn transmit(&self, frame: &NcmFrame) -> io::Result<()> {
             self.transmitted
                 .lock()
                 .expect("transmitted")
@@ -1700,26 +1926,21 @@ mod tests {
         let transmitted = Arc::new(Mutex::new(Vec::new()));
         let drops = Arc::new(AtomicUsize::new(0));
         let usb = FakeUsb {
-            reads: VecDeque::from([None, Some(incoming)]),
+            reads: Mutex::new(VecDeque::from([None, Some(incoming)])),
+            reads_wait_for_write: true,
+            statuses: Mutex::new(VecDeque::new()),
             writes: Arc::clone(&writes),
             write_timeouts: Arc::clone(&write_timeouts),
-            timeout_next_write: false,
+            timeout_next_write: AtomicBool::new(false),
             drops: Arc::clone(&drops),
         };
         let tap = FakeTap {
-            receives: VecDeque::from([tap_frame.clone()]),
+            receives: Mutex::new(VecDeque::from([tap_frame.clone()])),
             transmitted: Arc::clone(&transmitted),
             cancel_after_transmit: cancellation.clone(),
             drops: Arc::clone(&drops),
         };
-        run_bridge(
-            usb,
-            tap,
-            &cancellation,
-            Duration::from_millis(1),
-            Duration::from_secs(2),
-        )
-        .expect("bridge");
+        run_bridge(usb, tap, &cancellation, test_timeouts()).expect("bridge");
         assert_eq!(*transmitted.lock().expect("transmitted"), vec![usb_frame]);
         let written = writes.lock().expect("writes");
         assert_eq!(
@@ -1745,30 +1966,82 @@ mod tests {
         let transmitted = Arc::new(Mutex::new(Vec::new()));
         let drops = Arc::new(AtomicUsize::new(0));
         let usb = FakeUsb {
-            reads: VecDeque::from([None, Some(incoming)]),
+            reads: Mutex::new(VecDeque::from([None, Some(incoming)])),
+            reads_wait_for_write: true,
+            statuses: Mutex::new(VecDeque::new()),
             writes: Arc::new(Mutex::new(Vec::new())),
             write_timeouts: Arc::new(Mutex::new(Vec::new())),
-            timeout_next_write: true,
+            timeout_next_write: AtomicBool::new(true),
             drops: Arc::clone(&drops),
         };
         let tap = FakeTap {
-            receives: VecDeque::from([tap_frame]),
+            receives: Mutex::new(VecDeque::from([tap_frame])),
             transmitted: Arc::clone(&transmitted),
             cancel_after_transmit: cancellation.clone(),
             drops: Arc::clone(&drops),
         };
 
-        run_bridge(
-            usb,
-            tap,
-            &cancellation,
-            Duration::from_millis(1),
-            Duration::from_secs(2),
-        )
-        .expect("bridge stays alive after a timed-out Ethernet write");
+        run_bridge(usb, tap, &cancellation, test_timeouts())
+            .expect("bridge stays alive after a timed-out Ethernet write");
 
         assert_eq!(*transmitted.lock().expect("transmitted"), vec![usb_frame]);
         assert_eq!(drops.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn bridge_collects_link_notifications_so_the_iphone_accepts_frames() {
+        let cancellation = CancellationToken::default();
+        let usb_frame = NcmFrame::new(vec![0xaa; 60]).expect("frame");
+        let mut encoder = Ntb16Encoder::new(NtbParameters::default()).expect("encoder");
+        let incoming = encoder
+            .encode(std::slice::from_ref(&usb_frame))
+            .expect("NTB");
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let usb = FakeUsb {
+            reads: Mutex::new(VecDeque::from([Some(incoming)])),
+            reads_wait_for_write: true,
+            statuses: Mutex::new(VecDeque::from([
+                vec![0xa1, 0x2a, 0, 0, 3, 0, 8, 0],
+                vec![0xa1, 0x00, 1, 0, 3, 0, 0, 0],
+            ])),
+            writes: Arc::clone(&writes),
+            write_timeouts: Arc::new(Mutex::new(Vec::new())),
+            timeout_next_write: AtomicBool::new(false),
+            drops: Arc::clone(&drops),
+        };
+        let tap = FakeTap {
+            receives: Mutex::new(vec![NcmFrame::new(vec![0xbb; 60]).expect("frame"); 1000].into()),
+            transmitted: Arc::new(Mutex::new(Vec::new())),
+            cancel_after_transmit: cancellation.clone(),
+            drops,
+        };
+        run_bridge(usb, tap, &cancellation, test_timeouts()).expect("bridge");
+        assert!(!writes.lock().expect("writes").is_empty());
+    }
+
+    #[test]
+    fn link_notifications_report_only_the_connection_state() {
+        assert_eq!(
+            parse_link_notification(&[0xa1, 0x00, 1, 0, 3, 0, 0, 0]),
+            Some(true)
+        );
+        assert_eq!(
+            parse_link_notification(&[0xa1, 0x00, 0, 0, 3, 0, 0, 0]),
+            Some(false)
+        );
+        assert_eq!(
+            parse_link_notification(&[0xa1, 0x2a, 1, 0, 3, 0, 8, 0]),
+            None
+        );
+        assert_eq!(parse_link_notification(&[0xa1, 0x00, 1]), None);
+    }
+
+    #[test]
+    fn packet_aligned_blocks_are_terminated() {
+        assert!(needs_zero_length_packet(1024, 512));
+        assert!(!needs_zero_length_packet(1028, 512));
+        assert!(!needs_zero_length_packet(1024, 0));
     }
 
     #[test]
@@ -1777,26 +2050,22 @@ mod tests {
         let transmitted = Arc::new(Mutex::new(Vec::new()));
         let drops = Arc::new(AtomicUsize::new(0));
         let usb = FakeUsb {
-            reads: VecDeque::from([Some(vec![1, 2, 3])]),
+            reads: Mutex::new(VecDeque::from([Some(vec![1, 2, 3])])),
+            reads_wait_for_write: false,
+            statuses: Mutex::new(VecDeque::new()),
             writes: Arc::new(Mutex::new(Vec::new())),
             write_timeouts: Arc::new(Mutex::new(Vec::new())),
-            timeout_next_write: false,
+            timeout_next_write: AtomicBool::new(false),
             drops: Arc::clone(&drops),
         };
         let tap = FakeTap {
-            receives: VecDeque::new(),
+            receives: Mutex::new(VecDeque::new()),
             transmitted: Arc::clone(&transmitted),
             cancel_after_transmit: cancellation.clone(),
             drops: Arc::clone(&drops),
         };
         assert!(matches!(
-            run_bridge(
-                usb,
-                tap,
-                &cancellation,
-                Duration::from_millis(1),
-                Duration::from_secs(2),
-            ),
+            run_bridge(usb, tap, &cancellation, test_timeouts(),),
             Err(Error::InvalidNtb(_))
         ));
         assert!(transmitted.lock().expect("transmitted").is_empty());
