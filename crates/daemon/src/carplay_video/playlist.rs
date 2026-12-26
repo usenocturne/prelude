@@ -4,7 +4,11 @@ const BLOCKING_ATTRIBUTES: [&str; 3] =
     ["CAN-BLOCK-RELOAD", "CAN-SKIP-UNTIL", "CAN-SKIP-DATERANGES"];
 const FAIRPLAY_KEY_FORMAT: &str = "com.apple.streamingkeydelivery";
 const UNSUPPORTED_CODECS: [&str; 4] = ["dvh1", "dvhe", "av01", "vp09"];
+const MEDIA_TAG: &str = "#EXT-X-MEDIA:";
 const HEVC_CODECS: [&str; 2] = ["hvc1", "hev1"];
+const VIDEO_CODECS: [&str; 4] = ["avc1", "avc3", "hvc1", "hev1"];
+const DOLBY_AUDIO_CODECS: [&str; 2] = ["ac-3", "ec-3"];
+const UNSIZED_VARIANT_BANDWIDTH: u64 = 3_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Remote {
@@ -269,9 +273,31 @@ fn without_blocking_reload(line: &str) -> String {
 struct Variant<'a> {
     tag: &'a str,
     uri: &'a str,
+    audio_group: Option<&'a str>,
     decodable: bool,
     hevc: bool,
+    has_video: bool,
+    dolby_audio: bool,
     height: Option<u32>,
+    bandwidth: u64,
+}
+
+impl Variant<'_> {
+    fn cost(&self) -> (bool, bool, u8, u32, u64) {
+        let (size, distance) = match self.height {
+            Some(height) if height <= MAXIMUM_VARIANT_HEIGHT => {
+                (0, MAXIMUM_VARIANT_HEIGHT - height)
+            }
+            None => (1, 0),
+            Some(height) => (2, height),
+        };
+        let bandwidth = if self.height.is_none() && self.bandwidth <= UNSIZED_VARIANT_BANDWIDTH {
+            UNSIZED_VARIANT_BANDWIDTH - self.bandwidth
+        } else {
+            self.bandwidth
+        };
+        (!self.has_video, self.dolby_audio, size, distance, bandwidth)
+    }
 }
 
 fn filter_variants(text: &str) -> String {
@@ -302,41 +328,51 @@ fn filter_variants(text: &str) -> String {
         }
         index += 1;
     }
-    let decodable: Vec<&Variant<'_>> = variants
-        .iter()
-        .filter(|variant| variant.decodable)
-        .collect();
-    if decodable.is_empty() {
-        return text.to_owned();
-    }
-    let avc: Vec<&Variant<'_>> = decodable
-        .iter()
-        .copied()
+    let decodable = || variants.iter().filter(|variant| variant.decodable);
+    let Some(chosen) = decodable()
         .filter(|variant| !variant.hevc)
-        .collect();
-    let decodable = if avc.is_empty() { decodable } else { avc };
-    let small: Vec<&Variant<'_>> = decodable
-        .iter()
-        .copied()
-        .filter(|variant| {
-            variant
-                .height
-                .is_some_and(|height| height <= MAXIMUM_VARIANT_HEIGHT)
-        })
-        .collect();
-    let chosen = if small.is_empty() { decodable } else { small };
+        .min_by_key(|variant| variant.cost())
+        .or_else(|| decodable().min_by_key(|variant| variant.cost()))
+    else {
+        return text.to_owned();
+    };
     let mut output = String::with_capacity(text.len());
+    let audio = chosen_audio(&header, chosen.audio_group);
     for line in header {
+        if line.starts_with(MEDIA_TAG) && Some(line) != audio {
+            continue;
+        }
         output.push_str(line);
         output.push('\n');
     }
-    for variant in chosen {
-        output.push_str(variant.tag);
-        output.push('\n');
-        output.push_str(variant.uri);
+    for line in [chosen.tag, chosen.uri] {
+        output.push_str(line);
         output.push('\n');
     }
     output
+}
+
+fn chosen_audio<'a>(header: &[&'a str], group: Option<&str>) -> Option<&'a str> {
+    let group = group?;
+    let has = |line: &str, name: &str, wanted: &str| {
+        attributes(tag_value(line))
+            .iter()
+            .any(|(key, value)| *key == name && unquote(value) == wanted)
+    };
+    header
+        .iter()
+        .copied()
+        .filter(|line| {
+            line.starts_with(MEDIA_TAG)
+                && has(line, "TYPE", "AUDIO")
+                && has(line, "GROUP-ID", group)
+        })
+        .min_by_key(|line| {
+            (
+                !has(line, "DEFAULT", "YES"),
+                !has(line, "AUTOSELECT", "YES"),
+            )
+        })
 }
 
 fn variant<'a>(tag: &'a str, uri: &'a str) -> Variant<'a> {
@@ -354,6 +390,17 @@ fn variant<'a>(tag: &'a str, uri: &'a str) -> Variant<'a> {
     };
     let decodable = !has_codec(&UNSUPPORTED_CODECS);
     let hevc = has_codec(&HEVC_CODECS);
+    let has_video = codecs.is_none() || has_codec(&VIDEO_CODECS);
+    let dolby_audio = has_codec(&DOLBY_AUDIO_CODECS);
+    let bandwidth = attributes
+        .iter()
+        .find(|(name, _)| *name == "BANDWIDTH")
+        .and_then(|(_, value)| value.parse().ok())
+        .unwrap_or(0);
+    let audio_group = attributes
+        .iter()
+        .find(|(name, _)| *name == "AUDIO")
+        .map(|(_, value)| unquote(value));
     let height = attributes
         .iter()
         .find(|(name, _)| *name == "RESOLUTION")
@@ -362,9 +409,13 @@ fn variant<'a>(tag: &'a str, uri: &'a str) -> Variant<'a> {
     Variant {
         tag,
         uri,
+        audio_group,
         decodable,
         hevc,
+        has_video,
+        dolby_audio,
         height,
+        bandwidth,
     }
 }
 
@@ -439,11 +490,11 @@ mod tests {
     }
 
     #[test]
-    fn master_playlist_keeps_decodable_variants_up_to_720p() {
+    fn master_playlist_offers_only_the_best_h264_variant_up_to_720p() {
         let base = Remote::parse("http://127.0.0.1:5000/master.m3u8").expect("base");
         let text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=854x480,CODECS=\"avc1.4d401f,mp4a.40.2\"\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS=\"avc1.640020,mp4a.40.2\"\nmid.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\"\nhigh.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS=\"hvc1.2.4.L123.B0,mp4a.40.2\"\nhevc.m3u8\n#EXT-X-I-FRAME-STREAM-INF:URI=\"iframes.m3u8\"\n";
         let rewritten = rewrite(&base, text);
-        assert!(rewritten.contains("low.m3u8"));
+        assert!(!rewritten.contains("low.m3u8"));
         assert!(rewritten.contains("mid.m3u8"));
         assert!(!rewritten.contains("high.m3u8"));
         assert!(!rewritten.contains("hevc.m3u8"));
@@ -460,9 +511,68 @@ mod tests {
     }
 
     #[test]
-    fn master_playlist_without_small_variants_keeps_every_decodable_one() {
+    fn master_playlist_with_one_large_variant_is_unchanged() {
         let text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080\nhigh.m3u8\n";
         assert_eq!(filter_variants(text), text);
+    }
+
+    #[test]
+    fn variant_choice_prefers_playable_audio_and_modest_bandwidth() {
+        let chosen = |variants: &[(&str, &str)]| {
+            let text = variants
+                .iter()
+                .fold("#EXTM3U\n".to_owned(), |text, (attributes, uri)| {
+                    format!("{text}#EXT-X-STREAM-INF:{attributes}\n{uri}\n")
+                });
+            let filtered = filter_variants(&text);
+            assert_eq!(filtered.matches("#EXT-X-STREAM-INF:").count(), 1);
+            filtered.lines().last().unwrap_or_default().to_owned()
+        };
+        assert_eq!(
+            chosen(&[
+                (
+                    "BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,ec-3\"",
+                    "dolby"
+                ),
+                (
+                    "BANDWIDTH=5000000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"",
+                    "large"
+                ),
+                (
+                    "BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"",
+                    "small"
+                ),
+            ]),
+            "small"
+        );
+        assert_eq!(
+            chosen(&[
+                ("BANDWIDTH=9000000,RESOLUTION=3840x2160", "4k"),
+                ("BANDWIDTH=6000000,RESOLUTION=1920x1080", "1080p"),
+            ]),
+            "1080p"
+        );
+        assert_eq!(
+            chosen(&[
+                ("BANDWIDTH=64000,CODECS=\"mp4a.40.2\"", "audio"),
+                ("BANDWIDTH=500000,CODECS=\"avc1.4d401e,mp4a.40.2\"", "low"),
+                ("BANDWIDTH=2500000,CODECS=\"avc1.4d401f,mp4a.40.2\"", "mid"),
+                ("BANDWIDTH=8000000,CODECS=\"avc1.640028,mp4a.40.2\"", "high"),
+            ]),
+            "mid"
+        );
+    }
+
+    #[test]
+    fn only_the_audio_that_plays_is_fetched() {
+        let text = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Alternate\",DEFAULT=NO,AUTOSELECT=NO,URI=\"alt.m3u8\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Main\",DEFAULT=YES,AUTOSELECT=YES\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"b\",NAME=\"Other\",DEFAULT=YES,URI=\"other.m3u8\"\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"English\",DEFAULT=YES,URI=\"subs.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,AUDIO=\"a\",SUBTITLES=\"s\"\nvideo.m3u8\n";
+        let filtered = filter_variants(text);
+        assert_eq!(filtered.matches(MEDIA_TAG).count(), 1);
+        assert!(filtered.contains("NAME=\"Main\""));
+        assert!(filtered.contains("video.m3u8"));
+
+        let separate = text.replace("DEFAULT=NO,AUTOSELECT=NO", "DEFAULT=YES,AUTOSELECT=YES");
+        assert!(filter_variants(&separate).contains("alt.m3u8"));
     }
 
     #[test]

@@ -12,13 +12,17 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video::{VideoFrameExt, VideoFrameRef, VideoInfo};
 
-use super::{PCM_INPUT_CHANNELS, PCM_INPUT_SAMPLE_RATE, PcmInput, gst_error, make, set_checked};
+use super::{
+    PCM_INPUT_CHANNELS, PCM_INPUT_SAMPLE_RATE, PcmInput, caps_without_unsupported_colorimetry,
+    gst_error, make, set_checked,
+};
 use crate::{Error, LinuxDisplayHandle, Result};
 
 const BUS_POLL: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 const VIDEO_QUEUE_NS: u64 = 2_000_000_000;
 const SCALER_THREADS: u32 = 2;
+const RESUME_PERCENT: u8 = 50;
 const CLOCK_ALIGNMENT_THRESHOLD: gst::ClockTime = gst::ClockTime::from_seconds(1);
 const CLOCK_ALIGNMENT_MARGIN: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 
@@ -47,6 +51,7 @@ struct Counters {
 struct Shared {
     wanted_playing: bool,
     filling: bool,
+    started: bool,
     ready: bool,
     ended: bool,
     failed: bool,
@@ -61,6 +66,19 @@ impl Shared {
         } else {
             gst::State::Paused
         }
+    }
+
+    fn update_filling(&mut self, starved: bool) -> bool {
+        let percent = self.buffered_percent.unwrap_or(100);
+        let filling = if !self.started {
+            percent < 100
+        } else if self.filling {
+            percent < RESUME_PERCENT
+        } else {
+            starved && percent < RESUME_PERCENT
+        };
+        self.started |= percent == 100;
+        std::mem::replace(&mut self.filling, filling) != filling
     }
 }
 
@@ -118,7 +136,7 @@ impl UrlVideoPlayer {
             count_decoded_video(&video_input, Arc::clone(&counters));
             align_to_clock(&pipeline, [&video_input, &audio_input]);
             link_decoded_pads(&pipeline, &source, video_input, audio_input);
-            pin_hardware_decoder_io(&pipeline);
+            adapt_hardware_decoders(&pipeline);
             install_video_renderer(
                 &video_sink,
                 display.clone(),
@@ -357,6 +375,7 @@ fn link_decoded_pads(
             return;
         };
         discard.set_property("sync", false);
+        discard.set_property("async", false);
         if pipeline.add(&discard).is_ok() {
             let _ = discard.sync_state_with_parent();
             if let Some(sink) = discard.static_pad("sink") {
@@ -366,8 +385,15 @@ fn link_decoded_pads(
     });
 }
 
-fn pin_hardware_decoder_io(pipeline: &gst::Pipeline) {
+fn adapt_hardware_decoders(pipeline: &gst::Pipeline) {
     pipeline.connect_deep_element_added(|_, _, element| {
+        if element
+            .factory()
+            .is_some_and(|factory| matches!(factory.name().as_str(), "h264parse" | "h265parse"))
+            && let Some(sink) = element.static_pad("sink")
+        {
+            keep_presentation_times(&sink);
+        }
         let is_v4l2_decoder = element.factory().is_some_and(|factory| {
             factory.name().starts_with("v4l2") && factory.name().ends_with("dec")
         });
@@ -379,7 +405,49 @@ fn pin_hardware_decoder_io(pipeline: &gst::Pipeline) {
                 element.set_property_from_str(property, "mmap");
             }
         }
+        if let Some(sink) = element.static_pad("sink") {
+            accept_any_colorimetry(&sink);
+        }
     });
+}
+
+fn keep_presentation_times(sink: &gst::Pad) {
+    sink.add_probe(gst::PadProbeType::BUFFER, |_, info| {
+        if let Some(gst::PadProbeData::Buffer(buffer)) = info.data.as_mut()
+            && let (Some(pts), Some(dts)) = (buffer.pts(), buffer.dts())
+            && dts > pts
+        {
+            buffer.make_mut().set_dts(pts);
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+fn accept_any_colorimetry(sink: &gst::Pad) {
+    sink.add_probe(
+        gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::QUERY_DOWNSTREAM,
+        |pad, info| {
+            match info.data.as_mut() {
+                Some(gst::PadProbeData::Event(event)) => {
+                    if let gst::EventView::Caps(caps) = event.view()
+                        && let Some(adapted) = caps_without_unsupported_colorimetry(caps.caps())
+                    {
+                        *event = gst::event::Caps::new(&adapted);
+                    }
+                }
+                Some(gst::PadProbeData::Query(query)) => {
+                    if let gst::QueryViewMut::AcceptCaps(accept) = query.view_mut()
+                        && let Some(adapted) = caps_without_unsupported_colorimetry(accept.caps())
+                    {
+                        accept.set_result(pad.query_accept_caps(&adapted));
+                        return gst::PadProbeReturn::Handled;
+                    }
+                }
+                _ => {}
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
 }
 
 fn pad_media(pad: &gst::Pad) -> &'static str {
@@ -515,11 +583,27 @@ fn watch_bus(
             next_status += STATUS_INTERVAL;
             log_status(pipeline, shared, counters);
         }
-        let Some(message) = bus.timed_pop(BUS_POLL) else {
-            continue;
-        };
+        let message = bus.timed_pop(BUS_POLL);
         let Ok(mut state) = shared.lock() else {
             return;
+        };
+        if let Some(gst::MessageView::Buffering(buffering)) = message.as_ref().map(|m| m.view()) {
+            state.buffered_percent =
+                Some(u8::try_from(buffering.percent().clamp(0, 100)).unwrap_or(100));
+        }
+        if state.update_filling(output_starved(pipeline)) && state.wanted_playing {
+            let target = state.target_state();
+            tracing::info!(
+                percent = ?state.buffered_percent,
+                ?target,
+                "CarPlay video buffering changed"
+            );
+            pipeline.call_async(move |pipeline| {
+                let _ = pipeline.set_state(target);
+            });
+        }
+        let Some(message) = message else {
+            continue;
         };
         match message.view() {
             MessageView::Error(error) => {
@@ -530,25 +614,16 @@ fn watch_bus(
                     "CarPlay video playback failed"
                 );
             }
+            MessageView::Warning(warning) => {
+                tracing::warn!(
+                    warning = %warning.error(),
+                    debug = ?warning.debug(),
+                    "CarPlay video playback warning"
+                );
+            }
             MessageView::Eos(_) => {
                 state.ended = true;
                 tracing::info!("CarPlay video reached its end");
-            }
-            MessageView::Buffering(buffering) => {
-                let percent = u8::try_from(buffering.percent().clamp(0, 100)).unwrap_or(100);
-                state.buffered_percent = Some(percent);
-                let filling = percent < 100;
-                if filling != state.filling {
-                    state.filling = filling;
-                    if state.wanted_playing {
-                        let target = state.target_state();
-                        drop(state);
-                        tracing::info!(percent, ?target, "CarPlay video buffering changed");
-                        pipeline.call_async(move |pipeline| {
-                            let _ = pipeline.set_state(target);
-                        });
-                    }
-                }
             }
             MessageView::AsyncDone(_) => {
                 state.ready = true;
@@ -564,6 +639,18 @@ fn watch_bus(
             _ => {}
         }
     }
+}
+
+fn output_starved(pipeline: &gst::Pipeline) -> bool {
+    ["url-audio-queue", "url-video-queue"]
+        .into_iter()
+        .filter_map(|name| pipeline.by_name(name))
+        .find(|queue| {
+            queue
+                .static_pad("sink")
+                .is_some_and(|sink| sink.is_linked())
+        })
+        .is_some_and(|queue| queue.property::<u32>("current-level-buffers") == 0)
 }
 
 fn buffer_running_time(pad: &gst::Pad, info: &gst::PadProbeInfo<'_>) -> Option<gst::ClockTime> {
@@ -853,6 +940,62 @@ mod tests {
             "mixer input detached"
         );
         mixer.set_state(gst::State::Null).expect("stop mixer");
+    }
+
+    #[test]
+    fn decoders_accept_streams_with_unlisted_colorimetry() {
+        gst::init().expect("GStreamer");
+        let decoder = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                "video/x-h264,colorimetry=bt709"
+                    .parse::<gst::Caps>()
+                    .expect("decoder caps"),
+            )
+            .build()
+            .expect("capsfilter");
+        let sink = decoder.static_pad("sink").expect("sink pad");
+        let stream = "video/x-h264,chroma-format=4:2:0,bit-depth-luma=(uint)8,\
+                      bit-depth-chroma=(uint)8,colorimetry=2:4:5:4"
+            .parse::<gst::Caps>()
+            .expect("stream caps");
+        assert!(!sink.query_accept_caps(&stream));
+        accept_any_colorimetry(&sink);
+        assert!(sink.query_accept_caps(&stream));
+
+        decoder.set_state(gst::State::Paused).expect("paused");
+        assert!(sink.send_event(gst::event::StreamStart::new("video")));
+        sink.send_event(gst::event::Caps::new(&stream));
+        let received = sink.current_caps().expect("caps reached the decoder");
+        assert!(
+            !received
+                .structure(0)
+                .expect("structure")
+                .has_field("colorimetry")
+        );
+        decoder.set_state(gst::State::Null).expect("stopped");
+    }
+
+    #[test]
+    fn playback_pauses_only_when_the_output_runs_dry() {
+        let mut state = Shared {
+            buffered_percent: Some(20),
+            ..Shared::default()
+        };
+        assert!(state.update_filling(true));
+        assert!(state.filling, "the first fill waits for a full buffer");
+        state.buffered_percent = Some(100);
+        assert!(state.update_filling(true));
+        assert!(!state.filling);
+        state.buffered_percent = Some(9);
+        assert!(!state.update_filling(false), "decoded output remains");
+        assert!(state.update_filling(true));
+        assert!(state.filling);
+        state.buffered_percent = Some(30);
+        assert!(!state.update_filling(false));
+        state.buffered_percent = Some(60);
+        assert!(state.update_filling(false));
+        assert!(!state.filling);
     }
 
     #[test]
