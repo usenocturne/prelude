@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::{
     DeviceRole, InputDeviceProfile, InputParser, InputParserConfig, InputParserError,
-    MonotonicMicros, PlatformInputEvent, RawInputEvent, ResetReason,
+    MonotonicMicros, PlatformInputEvent, PlatformInputEventKind, RawInputEvent, ResetReason,
 };
 
 const DEFAULT_INPUT_DIRECTORY: &str = "/dev/input";
@@ -277,6 +277,21 @@ impl LinuxGpioKeyReader {
     }
 }
 
+fn poll_completed(result: nix::Result<i32>) -> Result<bool, LinuxInputError> {
+    match result {
+        Ok(_) => Ok(true),
+        Err(nix::errno::Errno::EINTR) => Ok(false),
+        Err(error) => Err(LinuxInputError::Poll(error)),
+    }
+}
+
+fn is_transient_read(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
 impl std::fmt::Debug for RoleDevice {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -295,6 +310,16 @@ pub struct LinuxInputBackend {
     clock: ReceiptClock,
     terminal: Option<LinuxInputTerminal>,
     touch_wait: TouchWaitWindow,
+    keep_reset_releases: bool,
+}
+
+fn without_reset_releases(mut events: Vec<PlatformInputEvent>) -> Vec<PlatformInputEvent> {
+    let is_reset =
+        |event: &PlatformInputEvent| matches!(event.kind, PlatformInputEventKind::Reset { .. });
+    if events.iter().any(is_reset) {
+        events.retain(is_reset);
+    }
+    events
 }
 
 impl LinuxInputBackend {
@@ -337,6 +362,7 @@ impl LinuxInputBackend {
             clock: ReceiptClock::new(),
             terminal: None,
             touch_wait: TouchWaitWindow::default(),
+            keep_reset_releases: true,
         })
     }
 
@@ -363,10 +389,8 @@ impl LinuxInputBackend {
         descriptors.push(PollFd::new(other, readable));
         let timeout_ms = u16::try_from(timeout.as_millis())
             .map_err(|_| LinuxInputError::InvalidConfig("input wait cannot be represented"))?;
-        match poll(&mut descriptors, timeout_ms) {
-            Ok(_) => {}
-            Err(nix::errno::Errno::EINTR) => return Ok(false),
-            Err(error) => return Err(LinuxInputError::Poll(error)),
+        if !poll_completed(poll(&mut descriptors, timeout_ms))? {
+            return Ok(false);
         }
         Ok(descriptors
             .last()
@@ -376,6 +400,13 @@ impl LinuxInputBackend {
 
     pub fn poll(&mut self) -> Result<LinuxInputBatch, LinuxInputError> {
         self.poll_within(self.config.poll_interval)
+    }
+
+    pub fn poll_host_ui(&mut self) -> Result<LinuxInputBatch, LinuxInputError> {
+        self.keep_reset_releases = false;
+        let batch = self.poll();
+        self.keep_reset_releases = true;
+        batch
     }
 
     pub fn poll_ready(&mut self) -> Result<LinuxInputBatch, LinuxInputError> {
@@ -402,10 +433,15 @@ impl LinuxInputBackend {
         let timeout_ms = u16::try_from(timeout.as_millis()).map_err(|_| {
             LinuxInputError::InvalidConfig("input poll interval cannot be represented")
         })?;
-        poll(&mut descriptors, timeout_ms).map_err(LinuxInputError::Poll)?;
+        let completed = poll_completed(poll(&mut descriptors, timeout_ms))?;
         let readiness = descriptors
             .iter()
-            .map(|descriptor| descriptor.revents().unwrap_or(PollFlags::empty()))
+            .map(|descriptor| {
+                descriptor
+                    .revents()
+                    .filter(|_| completed)
+                    .unwrap_or(PollFlags::empty())
+            })
             .collect::<Vec<_>>();
         drop(descriptors);
 
@@ -414,7 +450,8 @@ impl LinuxInputBackend {
             if ready.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL) {
                 let role = self.devices[index].role;
                 let timestamp = self.clock.now();
-                output.extend(self.parser.cancel_all(ResetReason::Unplugged, timestamp)?);
+                let events = self.parser.cancel_all(ResetReason::Unplugged, timestamp)?;
+                output.extend(self.filter_reset_releases(events));
                 let terminal = LinuxInputTerminal::DeviceUnplugged(role);
                 self.terminal = Some(terminal);
                 return Ok(LinuxInputBatch {
@@ -426,12 +463,17 @@ impl LinuxInputBackend {
                 continue;
             }
             let role = self.devices[index].role;
-            let fetched = match self.devices[index].device.fetch_events() {
-                Ok(events) => events.collect::<Vec<_>>(),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Vec::new(),
+            let fetched = self.devices[index]
+                .device
+                .fetch_events()
+                .map(|events| events.collect::<Vec<_>>());
+            let fetched = match fetched {
+                Ok(events) => events,
+                Err(error) if is_transient_read(&error) => Vec::new(),
                 Err(_) => {
                     let timestamp = self.clock.now();
-                    output.extend(self.parser.cancel_all(ResetReason::Unplugged, timestamp)?);
+                    let events = self.parser.cancel_all(ResetReason::Unplugged, timestamp)?;
+                    output.extend(self.filter_reset_releases(events));
                     let terminal = LinuxInputTerminal::DeviceReadFailed(role);
                     self.terminal = Some(terminal);
                     return Ok(LinuxInputBatch {
@@ -450,13 +492,14 @@ impl LinuxInputBackend {
                     );
                 }
                 let timestamp = self.clock.now();
-                output.extend(self.parser.process(RawInputEvent::new(
+                let events = self.parser.process(RawInputEvent::new(
                     role,
                     event.event_type().0,
                     event.code(),
                     event.value(),
                     timestamp,
-                ))?);
+                ))?;
+                output.extend(self.filter_reset_releases(events));
             }
         }
         output.extend(self.parser.advance_time(self.clock.now())?);
@@ -464,6 +507,14 @@ impl LinuxInputBackend {
             events: output,
             terminal: None,
         })
+    }
+
+    fn filter_reset_releases(&self, events: Vec<PlatformInputEvent>) -> Vec<PlatformInputEvent> {
+        if self.keep_reset_releases {
+            events
+        } else {
+            without_reset_releases(events)
+        }
     }
 
     pub fn cancel(&mut self) -> Result<LinuxInputBatch, LinuxInputError> {
@@ -647,5 +698,40 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn interruptions_are_not_device_failures() {
+        use nix::errno::Errno;
+
+        assert!(matches!(poll_completed(Ok(1)), Ok(true)));
+        assert!(matches!(poll_completed(Err(Errno::EINTR)), Ok(false)));
+        assert!(matches!(
+            poll_completed(Err(Errno::EINVAL)),
+            Err(LinuxInputError::Poll(Errno::EINVAL))
+        ));
+        assert!(is_transient_read(&io::ErrorKind::Interrupted.into()));
+        assert!(is_transient_read(&io::ErrorKind::WouldBlock.into()));
+        assert!(!is_transient_read(&io::Error::from(Errno::ENODEV)));
+    }
+
+    #[test]
+    fn host_ui_batches_drop_only_releases_created_by_a_reset() {
+        let event = |kind| PlatformInputEvent {
+            timestamp: MonotonicMicros(1),
+            kind,
+        };
+        let release = event(PlatformInputEventKind::Touch {
+            contact_id: 0,
+            phase: crate::TouchInputPhase::Up,
+            x: 1,
+            y: 2,
+        });
+        let reset = event(PlatformInputEventKind::Reset {
+            role: DeviceRole::Touch,
+            reason: ResetReason::SynDropped,
+        });
+        assert_eq!(without_reset_releases(vec![release]), [release]);
+        assert_eq!(without_reset_releases(vec![release, reset]), [reset]);
     }
 }

@@ -8,6 +8,7 @@ mod input;
 #[cfg(target_os = "linux")]
 mod linux_input;
 mod max20332;
+mod private_file;
 mod usb_role;
 
 pub use ambient_light::{
@@ -40,6 +41,7 @@ pub use max20332::{
     CONTROL3_POWER_ON_DEFAULT, DATA_SWITCH_MASK, DEVICE_ID, Max20332, Max20332Error,
     Max20332RegisterSnapshot, Max20332Status, RegisterBus, STATUS1, USB_DATA_PATH, VB_VALID_MASK,
 };
+pub use private_file::write_private_file;
 pub use usb_role::{
     HostBootOutcome, PlatformPaths, ProcessRoleCommand, RoleCommand, UsbRole, UsbRoleError,
     UsbRoleManager, UsbRoleTransaction, process_output_with_timeout,

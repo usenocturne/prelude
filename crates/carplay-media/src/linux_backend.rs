@@ -3,7 +3,7 @@ use std::{
     fs,
     os::unix::fs::FileTypeExt,
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -44,7 +44,7 @@ mod pcm_input;
 #[path = "url_player.rs"]
 mod url_player;
 use output_equalizer::OutputEqualizer;
-pub use pcm_input::{PCM_INPUT_CHANNELS, PCM_INPUT_SAMPLE_RATE, PcmInput};
+pub use pcm_input::{PCM_INPUT_CHANNELS, PCM_INPUT_SAMPLE_RATE, PcmInput, PcmRoute};
 pub use url_player::{UrlPlayerStatus, UrlVideoPlayer};
 
 const WORKER_POLL: Duration = Duration::from_millis(10);
@@ -273,7 +273,7 @@ pub struct LinuxVideoBackend {
     cancel: Arc<AtomicBool>,
     pipeline_control: PipelineControl,
     errors: Mutex<Receiver<BackendFailure>>,
-    events: Mutex<Receiver<VideoBackendEvent>>,
+    events: VideoEventReceivers,
     synchronization_telemetry: VideoSynchronizationTelemetry,
     worker: Option<JoinHandle<Result<VideoBackpressureStats>>>,
 }
@@ -366,7 +366,7 @@ impl LinuxVideoBackend {
         let worker_ingress = ingress.clone();
         let (startup_tx, startup_rx) = mpsc::sync_channel(1);
         let (error_tx, error_rx) = mpsc::sync_channel(8);
-        let (event_tx, event_rx) = mpsc::sync_channel(1);
+        let (event_tx, event_rx) = video_event_slots();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let pipeline_control = new_pipeline_control();
@@ -410,7 +410,7 @@ impl LinuxVideoBackend {
             cancel,
             pipeline_control,
             errors: Mutex::new(error_rx),
-            events: Mutex::new(event_rx),
+            events: event_rx,
             synchronization_telemetry,
             worker: Some(worker),
         })
@@ -429,7 +429,12 @@ impl LinuxVideoBackend {
     }
 
     pub fn try_event(&self) -> Result<Option<VideoBackendEvent>> {
-        try_receive(&self.events, "video event channel")
+        for slot in [&self.events.first_frame, &self.events.keyframe_request] {
+            if let Some(event) = try_receive(slot, "video event channel")? {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
     }
 
     pub fn synchronization_telemetry(&self) -> Result<VideoSynchronizationTelemetrySnapshot> {
@@ -468,13 +473,39 @@ impl Drop for LinuxVideoBackend {
     }
 }
 
+#[derive(Debug)]
+struct VideoEventReceivers {
+    first_frame: Mutex<Receiver<VideoBackendEvent>>,
+    keyframe_request: Mutex<Receiver<VideoBackendEvent>>,
+}
+
+struct VideoEventSenders {
+    first_frame: SyncSender<VideoBackendEvent>,
+    keyframe_request: SyncSender<VideoBackendEvent>,
+}
+
+fn video_event_slots() -> (VideoEventSenders, VideoEventReceivers) {
+    let (first_frame, first_frame_rx) = mpsc::sync_channel(1);
+    let (keyframe_request, keyframe_request_rx) = mpsc::sync_channel(1);
+    (
+        VideoEventSenders {
+            first_frame,
+            keyframe_request,
+        },
+        VideoEventReceivers {
+            first_frame: Mutex::new(first_frame_rx),
+            keyframe_request: Mutex::new(keyframe_request_rx),
+        },
+    )
+}
+
 struct VideoWorkerContext {
     ingress: VideoIngressBuffer,
     cancel: Arc<AtomicBool>,
     pipeline_control: PipelineControl,
     startup: SyncSender<Result<()>>,
     errors: SyncSender<BackendFailure>,
-    events: SyncSender<VideoBackendEvent>,
+    events: VideoEventSenders,
     synchronization_telemetry: VideoSynchronizationTelemetry,
     output_delay: AudioOutputDelay,
     low_latency: bool,
@@ -679,14 +710,18 @@ fn video_worker(context: VideoWorkerContext) -> Result<VideoBackpressureStats> {
                     if !pipeline.wait_for_presentation(schedule.deadline_ns, &cancel)? {
                         break;
                     }
-                    if let Err(error) = render_sample(
+                    match render_sample(
                         &sample,
                         presenter.as_mut(),
                         display.as_ref(),
                         display_registration.source(),
                     ) {
-                        report_failure(&errors, "video renderer", &error);
-                        return Err(error);
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(error) => {
+                            report_failure(&errors, "video renderer", &error);
+                            return Err(error);
+                        }
                     }
                     if let Some(decoded_frame) = decoded_frame {
                         synchronization_telemetry
@@ -700,7 +735,9 @@ fn video_worker(context: VideoWorkerContext) -> Result<VideoBackpressureStats> {
                     stall_watchdog.record_render();
                     if !first_frame_rendered {
                         first_frame_rendered = true;
-                        let _ = events.try_send(VideoBackendEvent::FirstFrameRendered);
+                        let _ = events
+                            .first_frame
+                            .try_send(VideoBackendEvent::FirstFrameRendered);
                     }
                 }
             }
@@ -726,8 +763,11 @@ fn video_worker(context: VideoWorkerContext) -> Result<VideoBackpressureStats> {
     ingress.stats()
 }
 
-fn send_keyframe_request(events: &SyncSender<VideoBackendEvent>) -> Result<()> {
-    match events.try_send(VideoBackendEvent::RequestKeyFrame) {
+fn send_keyframe_request(events: &VideoEventSenders) -> Result<()> {
+    match events
+        .keyframe_request
+        .try_send(VideoBackendEvent::RequestKeyFrame)
+    {
         Ok(()) | Err(mpsc::TrySendError::Full(_)) => Ok(()),
         Err(error) => Err(Error::Backend(format!(
             "cannot request a clean recovery keyframe: {error}"
@@ -771,7 +811,7 @@ impl VideoGstPipeline {
         low_latency: bool,
     ) -> Result<Self> {
         let plan = VideoPipelinePlan::new(configuration)?;
-        let pipeline = gst::Pipeline::new();
+        let pipeline = new_pipeline()?;
         let clock = gst::SystemClock::obtain();
         pipeline.use_clock(Some(&clock));
         let h264 = configuration.codec == WireVideoCodec::H264;
@@ -1197,7 +1237,7 @@ fn render_sample(
     presenter: Option<&mut WaylandPresenter>,
     display: Option<&LinuxDisplayHandle>,
     display_source: Option<u64>,
-) -> Result<()> {
+) -> Result<bool> {
     let buffer = sample
         .buffer()
         .ok_or_else(|| Error::Backend("decoded video sample has no buffer".to_owned()))?;
@@ -1246,7 +1286,9 @@ fn render_sample(
                 let target = uv_offset + row * width;
                 packed[target..target + width].copy_from_slice(&uv_plane[source..source + width]);
             }
-            display.submit_video_for_source(display_source, packed)
+            display
+                .submit_video_for_source(display_source, packed)
+                .map(|()| true)
         }
         _ => Err(Error::Backend(
             "video renderer has an invalid display ownership state".to_owned(),
@@ -1361,8 +1403,22 @@ fn prepare_usb_playback_controls(card_id: &str) -> Result<()> {
 }
 
 fn set_usb_playback_control(card_id: &str, control: &str, value: &str) -> Result<bool> {
-    let mut child = Command::new("/usr/bin/amixer")
-        .args(["--quiet", "--card", card_id, "sset", control, value])
+    let mut command = Command::new("/usr/bin/amixer");
+    command.args(["--quiet", "--card", card_id, "sset", control, value]);
+    run_mixer_command(&mut command, USB_MIXER_COMMAND_TIMEOUT)
+}
+
+fn kill_and_reap(mut child: Child) {
+    let _ = child.kill();
+    let _ = thread::Builder::new()
+        .name("prelude-mixer-reaper".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+fn run_mixer_command(command: &mut Command, timeout: Duration) -> Result<bool> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1370,21 +1426,19 @@ fn set_usb_playback_control(card_id: &str, control: &str, value: &str) -> Result
         .map_err(|error| {
             Error::Backend(format!("cannot start USB mixer initialization: {error}"))
         })?;
-    let deadline = Instant::now() + USB_MIXER_COMMAND_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status.success()),
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.try_wait();
+                kill_and_reap(child);
                 return Err(Error::Backend(
                     "USB mixer initialization exceeded its deadline".to_owned(),
                 ));
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.try_wait();
+                kill_and_reap(child);
                 return Err(Error::Backend(format!(
                     "cannot observe USB mixer initialization: {error}"
                 )));
@@ -1425,6 +1479,7 @@ struct QueuedAudioFrame {
 pub struct AudioFrameSender {
     stream_id: AudioStreamId,
     sender: SyncSender<QueuedAudioFrame>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl AudioFrameSender {
@@ -1434,6 +1489,7 @@ impl AudioFrameSender {
                 "audio frame belongs to a different stream".to_owned(),
             ));
         }
+        ensure_mixer_running(&self.cancel)?;
         queue_audio_frame(
             &self.sender,
             QueuedAudioFrame {
@@ -1442,6 +1498,16 @@ impl AudioFrameSender {
             },
         )
     }
+}
+
+fn ensure_mixer_running(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::NotReady {
+            component: "audio mixer",
+            state: "stopped",
+        });
+    }
+    Ok(())
 }
 
 fn queue_audio_frame(
@@ -1469,6 +1535,7 @@ pub struct LinuxAudioBackend {
     latency: Arc<Mutex<AudioLatencySnapshot>>,
     telemetry: Arc<Mutex<AudioBackendTelemetry>>,
     pipeline_control: PipelineControl,
+    flush_timeout: Duration,
     worker: Option<JoinHandle<Result<()>>>,
 }
 
@@ -1585,11 +1652,7 @@ impl LinuxAudioBackend {
         let output = ResolvedAudioOutput::resolve(config.route)?;
         let mut frame_senders = BTreeMap::new();
         let mut frame_receivers = BTreeMap::new();
-        for stream_id in [
-            AudioStreamId::Main,
-            AudioStreamId::Alternate,
-            AudioStreamId::High,
-        ] {
+        for stream_id in plan.streams.iter().map(|stream| stream.stream_id) {
             let (sender, receiver) = mpsc::sync_channel(config.command_capacity);
             frame_senders.insert(stream_id, sender);
             frame_receivers.insert(stream_id, receiver);
@@ -1644,6 +1707,7 @@ impl LinuxAudioBackend {
             latency,
             telemetry,
             pipeline_control,
+            flush_timeout: AUDIO_CONTROL_TIMEOUT,
             worker: Some(worker),
         })
     }
@@ -1663,8 +1727,9 @@ impl LinuxAudioBackend {
 
     fn try_submit_inner(&self, generation: Option<u64>, frame: EncryptedAudioFrame) -> Result<()> {
         let sender = self.frames.get(&frame.stream_id).ok_or_else(|| {
-            Error::InvalidAudio("audio frame has no bounded ingress queue".to_owned())
+            Error::InvalidAudio("audio frame has no configured mixer branch".to_owned())
         })?;
+        ensure_mixer_running(&self.cancel)?;
         queue_audio_frame(sender, QueuedAudioFrame { generation, frame })
     }
 
@@ -1685,6 +1750,7 @@ impl LinuxAudioBackend {
         self.frames.get(&stream_id).map(|sender| AudioFrameSender {
             stream_id,
             sender: sender.clone(),
+            cancel: Arc::clone(&self.cancel),
         })
     }
 
@@ -1842,12 +1908,16 @@ impl LinuxAudioBackend {
             self.flushing.store(false, Ordering::Release);
             return Err(error);
         }
-        let deadline = Instant::now() + AUDIO_CONTROL_TIMEOUT;
+        let deadline = Instant::now() + self.flush_timeout;
+        let mut queued = false;
         let result = (|| {
             let mut command = AudioControlCommand::Flush(reply_tx);
             loop {
                 match self.controls.try_send(command) {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        queued = true;
+                        break;
+                    }
                     Err(TrySendError::Full(returned)) if Instant::now() < deadline => {
                         command = returned;
                         thread::sleep(WORKER_POLL);
@@ -1873,6 +1943,17 @@ impl LinuxAudioBackend {
                 .map_err(Error::Backend)
         })();
         if let Err(error) = result {
+            if queued {
+                self.cancel.store(true, Ordering::Release);
+                return match interrupt_pipeline(&self.pipeline_control) {
+                    Ok(()) => Err(Error::Backend(format!(
+                        "{error}; the mixer was stopped to prevent a late flush"
+                    ))),
+                    Err(interrupt) => Err(Error::Backend(format!(
+                        "{error}; stopping the mixer also failed: {interrupt}"
+                    ))),
+                };
+            }
             let cleanup = finish_audio_pipeline_flush(&self.pipeline_control);
             self.flushing.store(false, Ordering::Release);
             return match cleanup {
@@ -2426,7 +2507,7 @@ impl AudioGstPipeline {
         equalizer_control: crate::EqualizerControl,
         echo_reference: Option<crate::EchoReference>,
     ) -> Result<Self> {
-        let pipeline = gst::Pipeline::new();
+        let pipeline = new_pipeline()?;
         let clock = gst::SystemClock::obtain();
         pipeline.use_clock(Some(&clock));
         let mixer = make("audiomixer", "carplay-mixer")?;
@@ -2671,17 +2752,7 @@ impl AudioGstPipeline {
                     "audio stream was not provisioned in the persistent mixer".to_owned(),
                 )
             })?;
-        let configured = &self.plan.streams[index];
-        if configured
-            .elements
-            .iter()
-            .map(|element| element.factory)
-            .ne(replacement.elements.iter().map(|element| element.factory))
-        {
-            return Err(Error::InvalidAudio(
-                "audio stream codec topology cannot change in a live mixer".to_owned(),
-            ));
-        }
+        self.plan.streams[index].check_live_replacement(&replacement)?;
         let source = self
             .sources
             .get(&stream.stream_id)
@@ -3033,8 +3104,16 @@ impl Drop for LinuxMicrophoneBackend {
     }
 }
 
+struct PacketizerGuard(MicrophonePacketizer);
+
+impl Drop for PacketizerGuard {
+    fn drop(&mut self) {
+        self.0.teardown();
+    }
+}
+
 fn microphone_worker(
-    mut packetizer: MicrophonePacketizer,
+    packetizer: MicrophonePacketizer,
     echo_canceller: Option<SharedEchoCanceller>,
     input: ResolvedMicrophoneInput,
     events: SyncSender<MicrophoneBackendEvent>,
@@ -3042,10 +3121,11 @@ fn microphone_worker(
     startup: SyncSender<Result<()>>,
     errors: SyncSender<BackendFailure>,
 ) -> Result<()> {
+    let mut packetizer = PacketizerGuard(packetizer);
     let initialized = (|| {
         gst::init()
             .map_err(|error| Error::Backend(format!("cannot initialize GStreamer: {error}")))?;
-        MicrophoneGstPipeline::start(&packetizer, &input, echo_canceller)
+        MicrophoneGstPipeline::start(&packetizer.0, &input, echo_canceller)
     })();
     let active = match initialized {
         Ok(active) => {
@@ -3068,7 +3148,6 @@ fn microphone_worker(
                 Err(error) => {
                     report_failure(&errors, "microphone", &error);
                     active.stop()?;
-                    packetizer.teardown();
                     return Err(error);
                 }
             }
@@ -3077,7 +3156,6 @@ fn microphone_worker(
         if let Err(error) = active.check_bus() {
             report_failure(&errors, "microphone", &error);
             active.stop()?;
-            packetizer.teardown();
             return Err(error);
         }
         let Some(sample) = active
@@ -3086,13 +3164,12 @@ fn microphone_worker(
         else {
             continue;
         };
-        let result = process_microphone_sample(&sample, &mut packetizer);
+        let result = process_microphone_sample(&sample, &mut packetizer.0);
         let (packets, level) = match result {
             Ok(packets) => packets,
             Err(error) => {
                 report_failure(&errors, "microphone", &error);
                 active.stop()?;
-                packetizer.teardown();
                 return Err(error);
             }
         };
@@ -3105,19 +3182,16 @@ fn microphone_worker(
                     );
                     report_failure(&errors, "microphone", &error);
                     active.stop()?;
-                    packetizer.teardown();
                     return Err(error);
                 }
                 Err(TrySendError::Disconnected(_)) => {
                     active.stop()?;
-                    packetizer.teardown();
                     return Ok(());
                 }
             }
         }
     }
     active.stop()?;
-    packetizer.teardown();
     let _ = events.try_send(MicrophoneBackendEvent::Stopped);
     Ok(())
 }
@@ -3135,7 +3209,7 @@ impl MicrophoneGstPipeline {
     ) -> Result<Self> {
         let plan = crate::MicrophonePipelinePlan::new(packetizer.config())?;
         let codec = packetizer.config().codec;
-        let pipeline = gst::Pipeline::new();
+        let pipeline = new_pipeline()?;
         let source = make("alsasrc", "built-in-microphone")?;
         set_checked(&source, "device", input.device())?;
         set_checked(
@@ -3338,6 +3412,11 @@ fn unblock_pipeline_sources(pipeline: &gst::Pipeline) {
     }
 }
 
+fn new_pipeline() -> Result<gst::Pipeline> {
+    gst::init().map_err(|error| Error::Backend(format!("cannot initialize GStreamer: {error}")))?;
+    Ok(gst::Pipeline::new())
+}
+
 fn begin_audio_pipeline_flush(control: &PipelineControl) -> Result<()> {
     send_audio_pipeline_flush_event(control, true)
 }
@@ -3532,7 +3611,7 @@ fn require_factory(factory: &str) -> Result<()> {
 }
 
 fn probe_alsa_output(device: &str) -> Result<()> {
-    let pipeline = gst::Pipeline::new();
+    let pipeline = new_pipeline()?;
     let sink = make("alsasink", "audio-output-preflight")?;
     set_checked(&sink, "device", device)?;
     pipeline
@@ -3563,7 +3642,7 @@ fn probe_alsa_output(device: &str) -> Result<()> {
 }
 
 fn prime_alsa_output(device: &str, latency: AudioLatencyConfig) -> Result<()> {
-    let pipeline = gst::Pipeline::new();
+    let pipeline = new_pipeline()?;
     let source = make("audiotestsrc", "audio-output-prime-source")?;
     set_checked(&source, "is-live", true)?;
     set_enum_checked(&source, "wave", "silence")?;
@@ -3603,7 +3682,7 @@ fn prime_alsa_output(device: &str, latency: AudioLatencyConfig) -> Result<()> {
 }
 
 fn probe_alsa_input(device: &str) -> Result<()> {
-    let pipeline = gst::Pipeline::new();
+    let pipeline = new_pipeline()?;
     let source = make("alsasrc", "microphone-input-preflight")?;
     set_checked(&source, "device", device)?;
     let sink = make("fakesink", "microphone-preflight-sink")?;
@@ -5182,5 +5261,137 @@ mod tests {
                     .has_field("colorimetry")
             );
         }
+    }
+
+    #[test]
+    fn a_keyframe_request_and_the_first_frame_never_hide_each_other() {
+        for keyframe_first in [true, false] {
+            let (senders, receivers) = video_event_slots();
+            let first_frame = || {
+                senders
+                    .first_frame
+                    .try_send(VideoBackendEvent::FirstFrameRendered)
+                    .expect("first frame slot");
+            };
+            if keyframe_first {
+                send_keyframe_request(&senders).expect("request");
+                first_frame();
+            } else {
+                first_frame();
+                send_keyframe_request(&senders).expect("request");
+            }
+            send_keyframe_request(&senders).expect("coalesced request");
+            let take = |slot: &Mutex<Receiver<VideoBackendEvent>>| {
+                try_receive(slot, "test").expect("slot")
+            };
+            assert!(matches!(
+                take(&receivers.first_frame),
+                Some(VideoBackendEvent::FirstFrameRendered)
+            ));
+            assert!(matches!(
+                take(&receivers.keyframe_request),
+                Some(VideoBackendEvent::RequestKeyFrame)
+            ));
+            assert!(take(&receivers.keyframe_request).is_none());
+        }
+    }
+
+    #[test]
+    fn a_stuck_mixer_command_is_killed_and_reaped() {
+        let directory = tempfile::tempdir().expect("directory");
+        let pid_file = directory.path().join("pid");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "echo $$ > \"$0\"; exec sleep 60"])
+            .arg(&pid_file);
+        let started = Instant::now();
+        assert!(run_mixer_command(&mut command, Duration::from_millis(500)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let pid = fs::read_to_string(pid_file).expect("pid");
+        let process = Path::new("/proc").join(pid.trim());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process.exists() {
+            assert!(Instant::now() < deadline, "the child was not reaped");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            run_mixer_command(&mut Command::new("true"), Duration::from_secs(5)).expect("true")
+        );
+    }
+
+    fn mixer_without_worker(capacity: usize) -> (LinuxAudioBackend, Receiver<AudioControlCommand>) {
+        gst::init().expect("GStreamer");
+        let pipeline = gst::Pipeline::new();
+        let source = gst::ElementFactory::make("appsrc")
+            .name("audio-source-100")
+            .build()
+            .expect("appsrc");
+        let sink = gst::ElementFactory::make("fakesink")
+            .build()
+            .expect("fakesink");
+        pipeline.add_many([&source, &sink]).expect("elements");
+        source.link(&sink).expect("link");
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("running pipeline");
+        let pipeline_control = new_pipeline_control();
+        register_pipeline(&pipeline_control, &pipeline).expect("register");
+        let (controls, control_rx) = mpsc::sync_channel(capacity);
+        let (frames, _) = mpsc::sync_channel(1);
+        let (_, errors) = mpsc::sync_channel(1);
+        (
+            LinuxAudioBackend {
+                frames: BTreeMap::from([(AudioStreamId::Main, frames)]),
+                controls,
+                cancel: Arc::new(AtomicBool::new(false)),
+                flushing: Arc::new(AtomicBool::new(false)),
+                errors: Mutex::new(errors),
+                latency: Arc::new(Mutex::new(AudioLatencySnapshot::unmeasured(
+                    AudioLatencyConfig::default(),
+                ))),
+                telemetry: Arc::default(),
+                pipeline_control,
+                flush_timeout: Duration::from_millis(20),
+                worker: None,
+            },
+            control_rx,
+        )
+    }
+
+    #[test]
+    fn only_an_unanswered_flush_stops_the_mixer() {
+        let frame = || queued_pcm(AudioStreamId::Main, None).frame;
+        let (mixer, controls) = mixer_without_worker(1);
+        let sender = mixer.frame_sender(AudioStreamId::Main).expect("sender");
+        assert!(mixer.flush().is_err());
+        assert!(matches!(
+            controls.try_recv(),
+            Ok(AudioControlCommand::Flush(_))
+        ));
+        assert!(mixer.cancel.load(Ordering::Acquire));
+        for result in [mixer.try_submit(frame()), sender.try_submit(frame())] {
+            assert!(matches!(
+                result,
+                Err(Error::NotReady {
+                    state: "stopped",
+                    ..
+                })
+            ));
+        }
+
+        let (mixer, _controls) = mixer_without_worker(0);
+        assert!(mixer.flush().is_err());
+        assert!(!mixer.cancel.load(Ordering::Acquire));
+        assert!(!mixer.flushing.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_frame_without_a_mixer_branch_is_refused_without_harm() {
+        let (mixer, _controls) = mixer_without_worker(1);
+        assert!(matches!(
+            mixer.try_submit(queued_pcm(AudioStreamId::Alternate, None).frame),
+            Err(Error::InvalidAudio(_))
+        ));
+        assert!(!mixer.cancel.load(Ordering::Acquire));
     }
 }

@@ -140,7 +140,7 @@ fn serve(
     let mut upstream = match proxy.connect(&remote) {
         Ok(upstream) => upstream,
         Err(error) => {
-            tracing::warn!(%error, url = %remote.url(), "CarPlay video source is unreachable");
+            tracing::warn!(%error, host = remote.host, "CarPlay video source is unreachable");
             return reply_status(&mut player, 502, "Bad Gateway");
         }
     };
@@ -200,7 +200,10 @@ fn serve_playlist(
     }
     let text = String::from_utf8_lossy(body);
     if playlist::is_fairplay(&text) {
-        tracing::warn!(url = %remote.url(), "CarPlay video is FairPlay protected and cannot play here");
+        tracing::warn!(
+            host = remote.host,
+            "CarPlay video is FairPlay protected and cannot play here"
+        );
         let _ = notices.try_send(GatewayNotice::FairPlayProtected);
     }
     let trimmed = playlist::trim_to(&text, start.seconds);
@@ -209,7 +212,11 @@ fn serve_playlist(
             if let Ok(mut offset) = start.offset.lock() {
                 *offset = offset.max(skipped);
             }
-            tracing::info!(skipped, url = %remote.url(), "CarPlay video starts part way in");
+            tracing::info!(
+                skipped,
+                host = remote.host,
+                "CarPlay video starts part way in"
+            );
             std::borrow::Cow::Owned(trimmed)
         }
         None => text,
@@ -233,17 +240,7 @@ fn relayed_head(head: &str, remote: &Remote) -> String {
         match name.trim().to_ascii_lowercase().as_str() {
             "connection" | "keep-alive" | "proxy-connection" => {}
             "location" => {
-                let value = value.trim();
-                let absolute = if value.starts_with('/') && !value.starts_with("//") {
-                    format!(
-                        "{}://{}{value}",
-                        if remote.secure { "https" } else { "http" },
-                        remote.authority()
-                    )
-                } else {
-                    value.to_owned()
-                };
-                let local = playlist::local_path(&absolute).unwrap_or(absolute);
+                let local = playlist::localize(remote, value.trim());
                 relayed.push_str(&format!("Location: {local}\r\n"));
             }
             _ => {
@@ -337,5 +334,19 @@ mod tests {
         let answer = fetch(&format!("http://{}/etc/passwd", gateway.address));
         assert!(answer.starts_with("HTTP/1.1 404"));
         assert_eq!(phone.connects.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn redirects_stay_inside_the_gateway() {
+        let remote = Remote::parse("https://host/a/b.m3u8").expect("remote");
+        for (location, local) in [
+            ("//cdn.example/path", "/~/https/cdn.example/path"),
+            ("/root", "/~/https/host/root"),
+            ("sibling.m3u8", "sibling.m3u8"),
+            ("http://cdn/x?sig=1", "/~/http/cdn/x?sig=1"),
+        ] {
+            let head = format!("HTTP/1.1 302 Found\r\nLocation: {location}");
+            assert!(relayed_head(&head, &remote).contains(&format!("\r\nLocation: {local}\r\n")));
+        }
     }
 }

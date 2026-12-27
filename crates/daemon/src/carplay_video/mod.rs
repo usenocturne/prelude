@@ -46,6 +46,7 @@ pub(crate) trait PlayerFactory: Send {
 pub(crate) trait Player: Send {
     fn set_rate(&mut self, rate: f64);
     fn set_muted(&mut self, muted: bool);
+    fn has_failed(&self) -> bool;
     fn status(&self) -> PlayerStatus;
 }
 
@@ -106,7 +107,10 @@ pub(crate) struct VideoSession {
     gateway: Option<Gateway>,
     player: Option<Box<dyn Player>>,
     current: Option<(String, bool)>,
+    screen_wanted: bool,
     screen_borrowed: bool,
+    showing_video: bool,
+    unsent_status: Option<bool>,
     notice_sender: SyncSender<GatewayNotice>,
     notices: Receiver<GatewayNotice>,
 }
@@ -141,7 +145,10 @@ impl VideoSession {
             gateway: None,
             player: None,
             current: None,
+            screen_wanted: false,
             screen_borrowed: false,
+            showing_video: false,
+            unsent_status: None,
             notice_sender,
             notices,
         }
@@ -181,13 +188,22 @@ impl VideoSession {
                 }
             }
         }
+        if self
+            .player
+            .as_ref()
+            .is_some_and(|player| player.has_failed())
+        {
+            self.abandon();
+        }
+        self.announce();
     }
 
     fn command(&mut self, body: &[u8]) {
-        if let Ok(Value::Dictionary(command)) = Value::from_reader(Cursor::new(body))
-            && command.get("type").and_then(Value::as_string) != Some("setProxyParameters")
-        {
-            tracing::debug!(?command, "CarPlay command from the iPhone");
+        if let Ok(Value::Dictionary(command)) = Value::from_reader(Cursor::new(body)) {
+            tracing::debug!(
+                kind = command.get("type").and_then(plist::Value::as_string),
+                "CarPlay command from the iPhone"
+            );
         }
         match self.decoder.decode(body) {
             Ok(Some(ControlEvent::VideoProxyOffered(offer))) => {
@@ -196,12 +212,13 @@ impl VideoSession {
                     Some(proxy) => {
                         tracing::info!(address = %proxy.address(), "the iPhone offered its video proxy");
                     }
-                    None => tracing::warn!(?offer, "the iPhone offered an unusable video proxy"),
+                    None => tracing::warn!("the iPhone offered an unusable video proxy"),
                 }
             }
             Ok(Some(ControlEvent::VideoPlaybackRequested)) => {
                 tracing::info!("the iPhone asked to show video");
-                self.borrow_screen(true);
+                self.screen_wanted = true;
+                self.announce();
             }
             Ok(Some(ControlEvent::VideoMovedToAudioOnly)) => {
                 tracing::info!("the iPhone moved the video to audio only");
@@ -234,6 +251,7 @@ impl VideoSession {
             .map(|player| {
                 let mut status = player.status();
                 status.position = status.position.map(|position| position + offset);
+                status.duration = status.duration.map(|duration| duration + offset);
                 status
             })
             .unwrap_or_default();
@@ -245,10 +263,10 @@ impl VideoSession {
             self.apply(action);
         }
         if handled.started {
-            self.send(allowed_command(self.player.is_some()));
-            if self.player.is_some() {
-                self.borrow_screen(true);
-            }
+            self.showing_video = self.player.is_some();
+            self.unsent_status = Some(self.showing_video);
+            self.screen_wanted |= self.showing_video;
+            self.announce();
         }
     }
 
@@ -290,33 +308,43 @@ impl VideoSession {
     fn load(&mut self, url: &str, start_seconds: f64, muted: bool) {
         self.player = None;
         self.gateway = None;
-        let Some(factory) = self.factory.as_ref() else {
-            return;
-        };
-        let Some(proxy) = self.proxy.clone() else {
-            tracing::warn!(url, "the iPhone sent a video before offering its proxy");
-            return;
-        };
         self.current = Some((url.to_owned(), muted));
-        let gateway = match Gateway::open(proxy, self.notice_sender.clone(), start_seconds) {
-            Ok(gateway) => gateway,
-            Err(error) => {
-                tracing::warn!(%error, "starting the CarPlay video gateway failed");
-                return;
-            }
-        };
-        let Some(local) = gateway.local_url(url) else {
-            tracing::warn!(url, "the iPhone sent a video URL that is not HTTP");
-            return;
-        };
-        match factory.start(&local, 0.0, muted) {
-            Ok(player) => {
-                tracing::info!(url, "CarPlay video loading");
-                self.player = Some(player);
-                self.gateway = Some(gateway);
-            }
-            Err(error) => tracing::warn!(%error, url, "starting the CarPlay video player failed"),
+        if let Err(error) = self.open(url, start_seconds, muted) {
+            tracing::warn!(error, "CarPlay video could not start");
+            self.abandon();
         }
+    }
+
+    fn open(&mut self, url: &str, start_seconds: f64, muted: bool) -> Result<(), String> {
+        let factory = self
+            .factory
+            .as_ref()
+            .ok_or_else(|| "no video player is available".to_owned())?;
+        let proxy = self
+            .proxy
+            .clone()
+            .ok_or_else(|| "the iPhone sent a video before offering its proxy".to_owned())?;
+        let gateway = Gateway::open(proxy, self.notice_sender.clone(), start_seconds)
+            .map_err(|error| format!("starting the video gateway failed: {error}"))?;
+        let local = gateway
+            .local_url(url)
+            .ok_or_else(|| "the iPhone sent a video URL that is not HTTP".to_owned())?;
+        self.player = Some(factory.start(&local, start_seconds, muted)?);
+        self.gateway = Some(gateway);
+        tracing::info!("CarPlay video loading");
+        Ok(())
+    }
+
+    fn abandon(&mut self) {
+        self.player = None;
+        self.gateway = None;
+        self.current = None;
+        self.queue = PlayQueue::default();
+        self.screen_wanted = false;
+        if std::mem::take(&mut self.showing_video) {
+            self.unsent_status = Some(false);
+        }
+        self.announce();
     }
 
     fn stop(&mut self, tell_phone: bool) {
@@ -327,18 +355,25 @@ impl VideoSession {
         if was_playing {
             tracing::info!("CarPlay video stopped");
         }
-        if tell_phone && self.screen_borrowed {
-            self.borrow_screen(false);
-        }
+        self.screen_wanted = false;
+        self.showing_video = false;
+        self.unsent_status = None;
         self.screen_borrowed &= tell_phone;
+        self.announce();
     }
 
-    fn borrow_screen(&mut self, borrow: bool) {
-        if self.screen_borrowed == borrow {
-            return;
+    fn announce(&mut self) {
+        if let Some(video) = self.unsent_status {
+            if !self.queue_event(allowed_command(video), None) {
+                return;
+            }
+            self.unsent_status = None;
         }
-        self.screen_borrowed = borrow;
-        self.send(change_screen_command(borrow));
+        if self.screen_borrowed != self.screen_wanted
+            && self.queue_event(change_screen_command(self.screen_wanted), None)
+        {
+            self.screen_borrowed = self.screen_wanted;
+        }
     }
 
     fn reply(&self, stream_id: u64, reply: &Value) {
@@ -351,24 +386,17 @@ impl VideoSession {
         params.insert("data".to_owned(), Value::Data(encoded));
         let mut body = Dictionary::new();
         body.insert("params".to_owned(), Value::Dictionary(params));
-        self.queue_event(Value::Dictionary(body), Some(stream_id));
-    }
-
-    fn send(&self, body: Value) {
-        self.queue_event(body, None);
-    }
-
-    fn queue_event(&self, body: Value, stream_id: Option<u64>) {
-        match self
-            .events
-            .try_send(EventWorkerCommand::Command { body, stream_id })
-        {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                tracing::warn!("CarPlay event channel is busy; dropped a video message");
-            }
-            Err(TrySendError::Disconnected(_)) => {}
+        if !self.queue_event(Value::Dictionary(body), Some(stream_id)) {
+            tracing::warn!("CarPlay event channel is busy; dropped a video reply");
         }
+    }
+
+    fn queue_event(&self, body: Value, stream_id: Option<u64>) -> bool {
+        !matches!(
+            self.events
+                .try_send(EventWorkerCommand::Command { body, stream_id }),
+            Err(TrySendError::Full(_))
+        )
     }
 }
 
@@ -426,12 +454,14 @@ mod tests {
     use prelude_net::{PeerIdentity, SessionPorts, TimingDescriptor};
 
     use super::*;
-    use crate::carplay_video::proxy::tests::{fake_phone, response};
+    use crate::carplay_video::proxy::tests::{FakePhone, fake_phone, response};
 
     #[derive(Default)]
     struct Recorded {
         started: Vec<(String, f64, bool)>,
         rates: Vec<f64>,
+        refuse: bool,
+        failed: bool,
     }
 
     struct FakeFactory(Arc<Mutex<Recorded>>);
@@ -445,9 +475,11 @@ mod tests {
             start_seconds: f64,
             muted: bool,
         ) -> Result<Box<dyn Player>, String> {
-            self.0
-                .lock()
-                .map_err(|_| "poisoned".to_owned())?
+            let mut recorded = self.0.lock().map_err(|_| "poisoned".to_owned())?;
+            if recorded.refuse {
+                return Err("refused".to_owned());
+            }
+            recorded
                 .started
                 .push((url.to_owned(), start_seconds, muted));
             Ok(Box::new(FakePlayer(Arc::clone(&self.0))))
@@ -463,11 +495,16 @@ mod tests {
 
         fn set_muted(&mut self, _muted: bool) {}
 
+        fn has_failed(&self) -> bool {
+            self.0.lock().is_ok_and(|recorded| recorded.failed)
+        }
+
         fn status(&self) -> PlayerStatus {
             PlayerStatus {
                 ready: true,
                 playing: true,
                 position: Some(5.0),
+                duration: Some(4.0),
                 ..PlayerStatus::default()
             }
         }
@@ -519,6 +556,68 @@ mod tests {
         }
     }
 
+    fn proxy_offer(phone: &FakePhone) -> ReceiverEvent {
+        let mut proxy = Dictionary::new();
+        proxy.insert(
+            "proxyUrl".to_owned(),
+            Value::String(phone.offer.url.clone()),
+        );
+        proxy.insert(
+            "proxyPort".to_owned(),
+            Value::from(u64::from(phone.offer.port)),
+        );
+        proxy.insert("proxyPsk".to_owned(), Value::Data(phone.offer.psk.clone()));
+        proxy.insert(
+            "proxyPskIdentity".to_owned(),
+            Value::Data(phone.offer.identity.clone()),
+        );
+        proxy.insert(
+            "proxyAuthorization".to_owned(),
+            Value::String(phone.offer.authorization.clone()),
+        );
+        ReceiverEvent::CommandReceived(command_body("setProxyParameters", proxy))
+    }
+
+    fn insert(url: &str) -> ReceiverEvent {
+        let mut item = Dictionary::new();
+        item.insert("Content-Location".to_owned(), Value::String(url.to_owned()));
+        stream_message(&[
+            ("type", Value::String("insertPlayQueueItem".to_owned())),
+            ("item", Value::Dictionary(item)),
+        ])
+    }
+
+    fn set_rate(rate: f64) -> ReceiverEvent {
+        stream_message(&[
+            ("type", Value::String("setRate".to_owned())),
+            ("rate", Value::Real(rate)),
+        ])
+    }
+
+    fn session(
+        capacity: usize,
+    ) -> (
+        VideoSession,
+        Receiver<EventWorkerCommand>,
+        Arc<Mutex<Recorded>>,
+    ) {
+        let (events, received) = mpsc::sync_channel(capacity);
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let session = VideoSession::new(
+            events,
+            Some(Box::new(FakeFactory(Arc::clone(&recorded)))),
+            0,
+        );
+        (session, received, recorded)
+    }
+
+    fn names(receiver: &Receiver<EventWorkerCommand>) -> Vec<String> {
+        drain(receiver)
+            .into_iter()
+            .filter_map(|(name, _)| name)
+            .collect()
+    }
+
     fn drain(receiver: &Receiver<EventWorkerCommand>) -> Vec<(Option<String>, Option<u64>)> {
         let mut sent = Vec::new();
         while let Ok(EventWorkerCommand::Command { body, stream_id }) = receiver.try_recv() {
@@ -568,24 +667,6 @@ mod tests {
             Some(Box::new(FakeFactory(Arc::clone(&recorded)))),
             0,
         );
-        let mut proxy = Dictionary::new();
-        proxy.insert(
-            "proxyUrl".to_owned(),
-            Value::String(phone.offer.url.clone()),
-        );
-        proxy.insert(
-            "proxyPort".to_owned(),
-            Value::from(u64::from(phone.offer.port)),
-        );
-        proxy.insert("proxyPsk".to_owned(), Value::Data(phone.offer.psk.clone()));
-        proxy.insert(
-            "proxyPskIdentity".to_owned(),
-            Value::Data(phone.offer.identity.clone()),
-        );
-        proxy.insert(
-            "proxyAuthorization".to_owned(),
-            Value::String(phone.offer.authorization.clone()),
-        );
         let mut item = Dictionary::new();
         item.insert(
             "Content-Location".to_owned(),
@@ -594,7 +675,7 @@ mod tests {
         item.insert("Start-Position".to_owned(), Value::Real(3.0));
         session.handle(&[
             negotiated(&["videoPlayback"]),
-            ReceiverEvent::CommandReceived(command_body("setProxyParameters", proxy)),
+            proxy_offer(&phone),
             stream_message(&[
                 ("type", Value::String("insertPlayQueueItem".to_owned())),
                 ("kind", Value::String("request".to_owned())),
@@ -612,7 +693,7 @@ mod tests {
             let (url, start, muted) = &recorded.started[0];
             assert!(url.starts_with("http://127.0.0.1:"));
             assert!(url.ends_with("/~/http/127.0.0.1:58539/master.m3u8"));
-            assert_eq!((*start, *muted), (0.0, false));
+            assert_eq!((*start, *muted), (3.0, false));
             assert_eq!(recorded.rates, vec![1.0]);
         }
         assert_eq!(
@@ -631,5 +712,139 @@ mod tests {
             drain(&received),
             vec![(Some("changeModes".to_owned()), None)]
         );
+    }
+
+    const ALLOWED: &str = "setVideoPlaybackAllowed";
+    const SCREEN: &str = "changeModes";
+
+    #[test]
+    fn failed_videos_give_the_screen_back() {
+        let phone = fake_phone(|_, _| response("application/vnd.apple.mpegurl", "#EXTM3U\n"));
+        let (mut session, received, recorded) = session(16);
+        recorded.lock().expect("recorded").refuse = true;
+        session.handle(&[
+            negotiated(&["videoPlayback"]),
+            proxy_offer(&phone),
+            ReceiverEvent::CommandReceived(command_body("requestVideoPlayback", Dictionary::new())),
+        ]);
+        session.screen_wanted = true;
+        session.poll();
+        assert_eq!(names(&received), [SCREEN]);
+        session.handle(&[insert("http://127.0.0.1:1/x.m3u8")]);
+        assert_eq!(names(&received), [SCREEN]);
+        assert!(!session.screen_borrowed);
+
+        recorded.lock().expect("recorded").refuse = false;
+        session.handle(&[insert("http://127.0.0.1:1/x.m3u8"), set_rate(1.0)]);
+        assert_eq!(names(&received), [ALLOWED, SCREEN]);
+        assert!(session.screen_borrowed);
+        recorded.lock().expect("recorded").failed = true;
+        session.poll();
+        assert_eq!(names(&received), [ALLOWED, SCREEN]);
+        assert!(!session.screen_borrowed && session.player.is_none() && session.current.is_none());
+        session.poll();
+        assert!(names(&received).is_empty());
+    }
+
+    #[test]
+    fn a_busy_event_channel_delays_screen_changes() {
+        let phone = fake_phone(|_, _| response("application/vnd.apple.mpegurl", "#EXTM3U\n"));
+        let (mut session, received, _) = session(1);
+        session.handle(&[
+            negotiated(&["videoPlayback"]),
+            proxy_offer(&phone),
+            insert("http://127.0.0.1:1/x.m3u8"),
+            set_rate(1.0),
+        ]);
+        assert_eq!(names(&received), [ALLOWED]);
+        assert!(!session.screen_borrowed);
+        session.poll();
+        assert_eq!(names(&received), [SCREEN]);
+        session.poll();
+        assert!(names(&received).is_empty());
+
+        session.queue_event(Value::Boolean(true), None);
+        session.stop(true);
+        assert!(session.screen_borrowed, "the release is still owed");
+        drain(&received);
+        session.poll();
+        assert_eq!(names(&received), [SCREEN]);
+
+        session.screen_wanted = true;
+        session.queue_event(Value::Boolean(true), None);
+        session.poll();
+        session.stop(false);
+        drain(&received);
+        session.poll();
+        assert!(names(&received).is_empty(), "a closed session stays quiet");
+    }
+
+    #[test]
+    fn a_seek_reopens_the_same_video_at_the_new_time() {
+        let phone = fake_phone(|_, _| response("application/vnd.apple.mpegurl", "#EXTM3U\n"));
+        let (mut session, _received, recorded) = session(16);
+        session.handle(&[
+            negotiated(&["videoPlayback"]),
+            proxy_offer(&phone),
+            insert("http://127.0.0.1:1/x.mp4"),
+            set_rate(1.0),
+            stream_message(&[
+                ("type", Value::String("seek".to_owned())),
+                ("time", Value::Real(60.0)),
+            ]),
+        ]);
+        let recorded = recorded.lock().expect("recorded");
+        let starts: Vec<f64> = recorded
+            .started
+            .iter()
+            .map(|(_, start, _)| *start)
+            .collect();
+        assert_eq!(starts, [0.0, 60.0]);
+        assert_eq!(recorded.rates, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn trimmed_videos_report_the_full_timeline() {
+        let playlist =
+            "#EXTM3U\n#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n#EXTINF:4,\nc.ts\n#EXT-X-ENDLIST\n";
+        let phone = fake_phone(move |_, _| response("application/vnd.apple.mpegurl", playlist));
+        let (mut session, received, recorded) = session(16);
+        session.handle(&[
+            negotiated(&["videoPlayback"]),
+            proxy_offer(&phone),
+            insert("http://127.0.0.1:1/x.m3u8"),
+            stream_message(&[
+                ("type", Value::String("seek".to_owned())),
+                ("time", Value::Real(9.0)),
+            ]),
+        ]);
+        let url = recorded.lock().expect("recorded").started[1].0.clone();
+        let (authority, path) = url["http://".len()..].split_once('/').expect("path");
+        let mut stream = std::net::TcpStream::connect(authority).expect("gateway");
+        std::io::Write::write_all(
+            &mut stream,
+            format!("GET /{path} HTTP/1.1\r\n\r\n").as_bytes(),
+        )
+        .expect("request");
+        std::io::Read::read_to_end(&mut stream, &mut Vec::new()).expect("playlist");
+        drain(&received);
+        session.handle(&[stream_message(&[
+            ("type", Value::String("playbackInfo".to_owned())),
+            ("kind", Value::String("request".to_owned())),
+        ])]);
+        let Ok(EventWorkerCommand::Command { body, .. }) = received.try_recv() else {
+            panic!("a reply was sent");
+        };
+        let reply = body
+            .as_dictionary()
+            .and_then(|body| body.get("params")?.as_dictionary()?.get("data")?.as_data())
+            .and_then(|data| Value::from_reader(Cursor::new(data.to_vec())).ok())
+            .expect("reply");
+        let info = reply
+            .as_dictionary()
+            .and_then(|reply| reply.get("value")?.as_dictionary())
+            .expect("info");
+        assert_eq!(info.get("position"), Some(&Value::Real(13.0)));
+        assert_eq!(info.get("duration"), Some(&Value::Real(12.0)));
     }
 }

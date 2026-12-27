@@ -5,7 +5,8 @@ use std::{
 
 use crate::{
     CancellationToken, EndpointDescriptor, Error, Result, TransferKind, UsbDeviceSnapshot,
-    UsbHandle, aoap::check_cancelled,
+    UsbHandle,
+    aoap::{MAX_LIBUSB_TIMEOUT, check_cancelled},
 };
 
 const MIN_TRANSFER_TIMEOUT: Duration = Duration::from_millis(1);
@@ -122,11 +123,11 @@ impl<H: UsbHandle> UsbAoapTransport<H> {
             return Ok(0);
         }
         let operation = "reading Android accessory bulk endpoint";
-        let started = Instant::now();
+        let mut started = None;
         let endpoint = self.endpoints.bulk_in;
         loop {
             check_cancelled(cancellation, operation)?;
-            let Some(transfer_timeout) = self.transfer_timeout(started, timeout) else {
+            let Some(transfer_timeout) = self.transfer_timeout(&mut started, timeout) else {
                 return Err(Error::Timeout { operation, timeout });
             };
             match self
@@ -152,21 +153,46 @@ impl<H: UsbHandle> UsbAoapTransport<H> {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<()> {
-        let operation = "writing Android accessory bulk endpoint";
-        let started = Instant::now();
-        let endpoint = self.endpoints.bulk_out;
+        let mut started = None;
         let mut offset = 0;
         while offset < bytes.len() {
+            offset += self.write_once(&bytes[offset..], &mut started, timeout, cancellation)?;
+        }
+        Ok(())
+    }
+
+    pub fn write(
+        &mut self,
+        bytes: &[u8],
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        self.write_once(bytes, &mut None, timeout, cancellation)
+    }
+
+    fn write_once(
+        &mut self,
+        bytes: &[u8],
+        started: &mut Option<Instant>,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<usize> {
+        let operation = "writing Android accessory bulk endpoint";
+        let endpoint = self.endpoints.bulk_out;
+        loop {
             check_cancelled(cancellation, operation)?;
             let Some(transfer_timeout) = self.transfer_timeout(started, timeout) else {
                 return Err(Error::Timeout { operation, timeout });
             };
             match self
                 .handle_mut()?
-                .write_bulk(endpoint, &bytes[offset..], transfer_timeout)
+                .write_bulk(endpoint, bytes, transfer_timeout)
             {
                 Ok(0) => return Err(Error::NoProgress { operation }),
-                Ok(length) => offset += length,
+                Ok(length) => return Ok(length),
                 Err(rusb::Error::Timeout | rusb::Error::Interrupted) => {}
                 Err(rusb::Error::Pipe) => {
                     self.handle_mut()?.clear_halt(endpoint).map_err(|source| {
@@ -176,17 +202,32 @@ impl<H: UsbHandle> UsbAoapTransport<H> {
                 Err(source) => return Err(Error::usb(operation, source)),
             }
         }
-        Ok(())
     }
 
     pub fn close(mut self) -> Result<()> {
         self.cleanup()
     }
 
-    fn transfer_timeout(&self, started: Instant, timeout: Duration) -> Option<Duration> {
-        let remaining = timeout.saturating_sub(started.elapsed());
-        (remaining >= MIN_TRANSFER_TIMEOUT)
-            .then(|| self.poll_interval.min(remaining).max(MIN_TRANSFER_TIMEOUT))
+    fn transfer_timeout(
+        &self,
+        started: &mut Option<Instant>,
+        timeout: Duration,
+    ) -> Option<Duration> {
+        if timeout.is_zero() {
+            return None;
+        }
+        let remaining = match started {
+            Some(started) => timeout.saturating_sub(started.elapsed()),
+            None => {
+                *started = Some(Instant::now());
+                timeout.max(MIN_TRANSFER_TIMEOUT)
+            }
+        };
+        (remaining >= MIN_TRANSFER_TIMEOUT).then(|| {
+            self.poll_interval
+                .min(remaining)
+                .clamp(MIN_TRANSFER_TIMEOUT, MAX_LIBUSB_TIMEOUT)
+        })
     }
 
     fn handle_mut(&mut self) -> Result<&mut H> {
@@ -275,8 +316,13 @@ impl<H: UsbHandle> Read for AoapIo<H> {
 impl<H: UsbHandle> Write for AoapIo<H> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.transport
+            .write(bytes, self.write_timeout, &self.cancellation)
+            .map_err(io_error)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.transport
             .write_all(bytes, self.write_timeout, &self.cancellation)
-            .map(|()| bytes.len())
             .map_err(io_error)
     }
 
@@ -288,7 +334,7 @@ impl<H: UsbHandle> Write for AoapIo<H> {
 fn io_error(error: Error) -> io::Error {
     let kind = match error {
         Error::Timeout { .. } => io::ErrorKind::TimedOut,
-        Error::Cancelled { .. } => io::ErrorKind::Interrupted,
+        Error::Cancelled { .. } => io::ErrorKind::ConnectionAborted,
         Error::Disconnected { .. } => io::ErrorKind::BrokenPipe,
         _ => io::ErrorKind::Other,
     };

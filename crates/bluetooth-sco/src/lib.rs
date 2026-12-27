@@ -99,6 +99,10 @@ impl ScoListener {
         if !wait_readable(&self.fd, timeout)? {
             return Ok(None);
         }
+        self.accept_queued()
+    }
+
+    fn accept_queued(&self) -> io::Result<Option<IncomingSco>> {
         let mut remote = SockaddrSco::default();
         let mut length = socklen::<SockaddrSco>();
         let raw = match check(accept_raw(&self.fd, &mut remote, &mut length)) {
@@ -196,11 +200,16 @@ impl ScoLink {
 
 #[cfg(target_os = "linux")]
 fn sco_socket() -> io::Result<OwnedFd> {
+    listening_socket(libc::AF_BLUETOOTH, BTPROTO_SCO)
+}
+
+#[cfg(target_os = "linux")]
+fn listening_socket(family: libc::c_int, protocol: libc::c_int) -> io::Result<OwnedFd> {
     let raw = check(unsafe {
         libc::socket(
-            libc::AF_BLUETOOTH,
-            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-            BTPROTO_SCO,
+            family,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            protocol,
         )
     })?;
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
@@ -335,6 +344,31 @@ mod tests {
         assert_eq!(size_of::<SockaddrSco>(), 8);
         assert_eq!(size_of::<ScoOptions>(), 2);
         assert_eq!(size_of::<BtVoice>(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_drained_listener_never_blocks_and_accepted_links_do() {
+        let fd = listening_socket(libc::AF_UNIX, 0).expect("listener");
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let name = format!("prelude-sco-{}", std::process::id());
+        for (target, byte) in address.sun_path[1..].iter_mut().zip(name.bytes()) {
+            *target = byte as libc::c_char;
+        }
+        let address = (&raw const address).cast::<libc::sockaddr>();
+        let length = socklen::<libc::sockaddr_un>();
+        check(unsafe { libc::bind(fd.as_raw_fd(), address, length) }).expect("bind");
+        check(unsafe { libc::listen(fd.as_raw_fd(), 1) }).expect("listen");
+        let listener = ScoListener { fd };
+
+        let client = listening_socket(libc::AF_UNIX, 0).expect("client");
+        check(unsafe { libc::connect(client.as_raw_fd(), address, length) }).expect("connect");
+        assert!(wait_readable(&listener.fd, Duration::ZERO).expect("poll"));
+        let accepted = listener.accept_queued().expect("accept").expect("link");
+        let flags = check(unsafe { libc::fcntl(accepted.fd.as_raw_fd(), libc::F_GETFL) });
+        assert_eq!(flags.expect("flags") & libc::O_NONBLOCK, 0);
+        assert!(listener.accept_queued().expect("drained queue").is_none());
     }
 
     #[test]

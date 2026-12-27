@@ -26,7 +26,10 @@ use sonora::{
     config::{EchoCanceller, HighPassFilter, NoiseSuppression},
 };
 
-use crate::wireless_runtime::{SharedBluetoothAddress, SharedBluetoothControl, remember_phone};
+use crate::{
+    wireless_phones::UserActions,
+    wireless_runtime::{SharedBluetoothAddress, SharedBluetoothControl, remember_phone},
+};
 
 #[cfg(all(target_os = "linux", feature = "linux-media"))]
 pub(crate) use bridge::CallBridge;
@@ -168,6 +171,7 @@ pub(crate) struct HandsFree {
     usb_sessions: Arc<AtomicUsize>,
     expected: Arc<AtomicBool>,
     codecs: CallCodecs,
+    actions: UserActions,
 }
 
 #[derive(Debug)]
@@ -197,6 +201,7 @@ impl HandsFree {
             listeners: Arc::default(),
             usb_sessions: Arc::default(),
             expected: Arc::new(AtomicBool::new(true)),
+            actions: UserActions::default(),
         }
     }
 
@@ -255,7 +260,12 @@ impl HandsFree {
         control.is_paired(&format_address(address))
     }
 
-    pub(crate) fn remember_phone(&self, phone_address: &str) {
+    pub(crate) fn with_user_actions(mut self, actions: UserActions) -> Self {
+        self.actions = actions;
+        self
+    }
+
+    pub(crate) fn remember_phone(&self, phone_address: &str, since: Instant) {
         let Some(address) = parse_address(phone_address) else {
             return;
         };
@@ -263,8 +273,10 @@ impl HandsFree {
         if let Err(error) = remember_phone(
             &self.state_dir,
             &self.control,
+            &self.actions,
             PhoneKind::AndroidAuto,
             &address,
+            since,
         ) {
             tracing::warn!(phone = address, %error, "remembering the hands-free phone failed");
         }

@@ -93,12 +93,13 @@ impl WiredCarrier {
                 "private Lockdown carkit service is disabled by policy",
             ));
         }
-        let previous_configuration = candidate.active_configuration;
         let mut activator = Config6Activator::new(
             crate::config6::LibUsbConfig6Backend::default(),
             self.config.config6_timeouts,
         );
-        let active = activator.activate(candidate, self.config.config6_policy)?;
+        let active =
+            activator.activate_cancellable(candidate, self.config.config6_policy, cancellation)?;
+        let mut reader = None;
         let result = (|| {
             cancellation.check("opening the configuration-6 carkit carrier")?;
             let device_identifier =
@@ -117,6 +118,7 @@ impl WiredCarrier {
                 self.config.mux_handshake_timeout,
                 self.config.mux_io_timeout,
             )?;
+            reader = host.take_reader();
             cancellation.check("starting the configuration-6 usbmux carrier")?;
             let store = PairRecordStore::new(&self.config.pairing_records_directory);
             let (lockdown, service, syslog) = start_carkit_service(
@@ -133,15 +135,23 @@ impl WiredCarrier {
                 lockdown,
                 service,
                 active_candidate: active.clone(),
-                previous_configuration,
+                previous_configuration: candidate.active_configuration,
                 usbmux_interface_number,
                 syslog_tap,
+                reader: None,
             })
         })();
-        if result.is_err() {
-            activator.restore(&active, previous_configuration, self.config.config6_policy)?;
+        match result {
+            Ok(mut stream) => {
+                stream.reader = reader;
+                Ok(stream)
+            }
+            Err(error) => {
+                join_reader(reader);
+                activator.roll_back(candidate, self.config.config6_policy, false);
+                Err(error)
+            }
         }
-        result
     }
 
     pub fn disconnect(&self, stream: CarkitByteStream) -> Result<()> {
@@ -151,10 +161,13 @@ impl WiredCarrier {
             active_candidate,
             previous_configuration,
             usbmux_interface_number: _,
-            syslog_tap: _,
+            syslog_tap,
+            reader,
         } = stream;
+        drop(syslog_tap);
         drop(service);
         drop(lockdown);
+        join_reader(reader);
         let mut activator = Config6Activator::new(
             crate::config6::LibUsbConfig6Backend::default(),
             self.config.config6_timeouts,
@@ -169,6 +182,12 @@ impl WiredCarrier {
 
     pub fn config(&self) -> &WiredCarrierConfig {
         &self.config
+    }
+}
+
+fn join_reader(reader: Option<JoinHandle<()>>) {
+    if let Some(reader) = reader {
+        let _ = reader.join();
     }
 }
 
@@ -285,6 +304,7 @@ pub struct CarkitByteStream {
     previous_configuration: Option<u8>,
     usbmux_interface_number: u8,
     syslog_tap: Option<SyslogTap>,
+    reader: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for CarkitByteStream {

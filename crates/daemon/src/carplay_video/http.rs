@@ -84,7 +84,7 @@ fn read_chunked<R: Read>(source: &mut R, limit: usize) -> io::Result<Vec<u8>> {
             while !read_line(source)?.is_empty() {}
             return Ok(body);
         }
-        if body.len() + size > limit {
+        if size > limit - body.len() {
             return Err(too_large());
         }
         let start = body.len();
@@ -204,5 +204,18 @@ mod tests {
         );
         let mut source = Cursor::new(vec![b'x'; 11]);
         assert!(read_body(head, Vec::new(), &mut source, 10).is_err());
+    }
+
+    #[test]
+    fn chunk_sizes_cannot_overflow_the_limit() {
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked";
+        let huge = format!("1\r\na\r\n{:x}\r\n", usize::MAX);
+        let mut source = Cursor::new(huge.into_bytes());
+        assert!(read_body(head, Vec::new(), &mut source, 16).is_err());
+        let mut source = Cursor::new(b"4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n".to_vec());
+        assert_eq!(
+            read_body(head, Vec::new(), &mut source, 8).expect("exact limit"),
+            b"abcdefgh"
+        );
     }
 }

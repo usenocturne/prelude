@@ -252,16 +252,12 @@ impl PairingStore {
             )));
         }
         reject_symlink_if_present(path)?;
-        let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary = self.directory.join(format!(
-            ".{}.tmp-{}-{sequence}",
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| Error::Storage("storage filename is not UTF-8".to_owned()))?,
-            std::process::id()
-        ));
-        let write_result = (|| {
-            let mut file = secure_create_new(&temporary)?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| Error::Storage("storage filename is not UTF-8".to_owned()))?;
+        let (temporary, mut file) = create_staged(&self.directory, name)?;
+        let staged = (|| {
             file.write_all(encoded).map_err(|error| {
                 Error::Storage(format!("write {}: {error}", temporary.display()))
             })?;
@@ -274,17 +270,15 @@ impl PairingStore {
                     path.display(),
                     temporary.display()
                 ))
-            })?;
-            File::open(&self.directory)
-                .and_then(|directory| directory.sync_all())
-                .map_err(|error| {
-                    Error::Storage(format!("sync {}: {error}", self.directory.display()))
-                })
+            })
         })();
-        if write_result.is_err() {
+        if staged.is_err() {
             let _ = fs::remove_file(&temporary);
+            return staged;
         }
-        write_result
+        File::open(&self.directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| Error::Storage(format!("sync {}: {error}", self.directory.display())))
     }
 }
 
@@ -403,8 +397,30 @@ fn reject_symlink_if_present(path: &Path) -> Result<()> {
     }
 }
 
+fn create_staged(directory: &Path, name: &str) -> Result<(PathBuf, File)> {
+    const ATTEMPTS: usize = 64;
+
+    for _ in 0..ATTEMPTS {
+        let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(".{name}.tmp-{}-{sequence}", std::process::id()));
+        match secure_create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(Error::Storage(format!(
+                    "create {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Err(Error::Storage(format!(
+        "every staging name for {name} is taken"
+    )))
+}
+
 #[cfg(unix)]
-fn secure_create_new(path: &Path) -> Result<File> {
+fn secure_create_new(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     OpenOptions::new()
@@ -412,14 +428,11 @@ fn secure_create_new(path: &Path) -> Result<File> {
         .write(true)
         .mode(0o600)
         .open(path)
-        .map_err(|error| Error::Storage(format!("create {}: {error}", path.display())))
 }
 
 #[cfg(not(unix))]
-fn secure_create_new(_path: &Path) -> Result<File> {
-    Err(Error::Unsupported(
-        "secure pairing storage requires Unix permission semantics",
-    ))
+fn secure_create_new(_path: &Path) -> std::io::Result<File> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(unix)]
@@ -599,5 +612,25 @@ mod tests {
         let controller = SigningKey::from_bytes(&[4; 32]).verifying_key().to_bytes();
         first.save_pairing("phone", controller).expect("save");
         assert_eq!(second.pairing("phone").expect("load"), Some(controller));
+    }
+
+    #[test]
+    fn a_staging_collision_is_skipped_and_never_deleted() {
+        let directory = tempfile::tempdir().expect("storage directory");
+        let next = TEMPORARY_SEQUENCE.load(Ordering::Relaxed);
+        let taken = (next..next + 32)
+            .map(|sequence| {
+                let path = directory
+                    .path()
+                    .join(format!(".record.tmp-{}-{sequence}", std::process::id()));
+                fs::write(&path, b"other writer").expect("other writer");
+                path
+            })
+            .collect::<Vec<_>>();
+        let (staged, _file) = create_staged(directory.path(), "record").expect("staged file");
+        assert!(!taken.contains(&staged));
+        for path in taken {
+            assert_eq!(fs::read(path).expect("intact"), b"other writer");
+        }
     }
 }

@@ -111,6 +111,9 @@ superbird_init_unit = text(
 superbird_metadata_template = text(
     "meta-prelude/recipes-core/superbird-init/files/superbird-meta.json.in"
 )
+monorepo_source = text("meta-prelude/recipes-core/prelude-monorepo.inc")
+if any(line.split("=")[0].strip() == "S" for line in monorepo_source.splitlines()):
+    fail("prelude-monorepo.inc overrides S, which fails do_unpack in remote builds")
 host_test_recipe = text(
     "meta-prelude/recipes-core/prelude-host-test/prelude-host-test_0.1.0.bb"
 )
@@ -387,6 +390,8 @@ for safety_contract in (
     "/proc/sys/kernel/random/boot_id",
     "diagnostics_root/runs/$run_id",
     '"$diagnostics_root/latest-run"',
+    'capture "$diagnostics"\n',
+    'capture "$diagnostics/restored"\n',
 ):
     if safety_contract not in host_test_runner:
         fail(f"USB host-test runner is missing its safety contract: {safety_contract}")

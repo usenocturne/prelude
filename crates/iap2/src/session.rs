@@ -324,11 +324,27 @@ where
         identification: IdentificationInformation,
         wifi_configuration: AccessoryWifiConfiguration,
     ) -> Result<Self, SessionError> {
+        Self::new_wireless_with_timeouts(
+            stream,
+            provider,
+            identification,
+            wifi_configuration,
+            SessionTimeouts::default(),
+        )
+    }
+
+    pub fn new_wireless_with_timeouts(
+        stream: S,
+        provider: P,
+        identification: IdentificationInformation,
+        wifi_configuration: AccessoryWifiConfiguration,
+        timeouts: SessionTimeouts,
+    ) -> Result<Self, SessionError> {
         let mut session = Self::new_with_profile(
             stream,
             provider,
             identification,
-            SessionTimeouts::default(),
+            timeouts,
             LinkProfile::Reliable,
         )?;
         session.wifi_configuration = Some(wifi_configuration);
@@ -341,11 +357,27 @@ where
         identification: IdentificationInformation,
         wifi_configuration: AccessoryWifiConfiguration,
     ) -> Result<Self, SessionError> {
+        Self::new_wireless_tunnel_with_timeouts(
+            stream,
+            provider,
+            identification,
+            wifi_configuration,
+            SessionTimeouts::default(),
+        )
+    }
+
+    pub fn new_wireless_tunnel_with_timeouts(
+        stream: S,
+        provider: P,
+        identification: IdentificationInformation,
+        wifi_configuration: AccessoryWifiConfiguration,
+        timeouts: SessionTimeouts,
+    ) -> Result<Self, SessionError> {
         let mut session = Self::new_with_profile(
             stream,
             provider,
             identification,
-            SessionTimeouts::default(),
+            timeouts,
             LinkProfile::Tunnel,
         )?;
         session.wifi_configuration = Some(wifi_configuration);
@@ -653,9 +685,21 @@ where
                 }
                 Err(error) => return Err(error),
             };
+            self.check_setup_deadline(setup_deadline)?;
             self.process_setup_frame(frame)?;
         }
+        self.check_setup_deadline(setup_deadline)?;
         self.phase = SessionPhase::ReadyForCarPlay;
+        Ok(())
+    }
+
+    fn check_setup_deadline(&mut self, setup_deadline: Instant) -> Result<(), SessionError> {
+        if self.auth.deadline().is_some() {
+            self.auth.check_deadline()?;
+        }
+        if Instant::now() >= setup_deadline {
+            return Err(SessionError::SetupTimeout);
+        }
         Ok(())
     }
 
@@ -840,22 +884,28 @@ where
             .ok_or(SessionError::PeerPacketLengthTooSmall(
                 self.peer_max_packet_length,
             ))?;
-        for payload in encoded.chunks(maximum_payload) {
-            self.outgoing_sequence = self.outgoing_sequence.wrapping_add(1);
+        for (index, payload) in encoded.chunks(maximum_payload).enumerate() {
+            let sequence = self.outgoing_sequence.wrapping_add(1);
             let packet = LinkPacket::with_payload(
                 ControlBits::ACK,
-                self.outgoing_sequence,
+                sequence,
                 self.incoming_sequence,
                 CONTROL_SESSION_ID,
                 Bytes::copy_from_slice(payload),
             )
             .encode()?;
-            match self.write_raw_before(&packet, deadline) {
-                Err(SessionError::Io { source, .. }) if timeout_error(&source) => {
-                    return Err(SessionError::ResponseDeadlineExceeded);
+            if let Err(error) = self.write_raw_before(&packet, deadline) {
+                if index > 0 {
+                    self.phase = SessionPhase::Failed;
                 }
-                result => result?,
+                return Err(match error {
+                    SessionError::Io { source, .. } if timeout_error(&source) => {
+                        SessionError::ResponseDeadlineExceeded
+                    }
+                    error => error,
+                });
             }
+            self.outgoing_sequence = sequence;
         }
         Ok(())
     }
@@ -959,23 +1009,50 @@ where
     }
 
     fn write_raw_before(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), SessionError> {
-        let now = Instant::now();
-        if now >= deadline {
+        self.bound_write(deadline)?;
+        let result = self.transmit(bytes, deadline);
+        if result.is_err() {
+            self.phase = SessionPhase::Failed;
+        }
+        result
+    }
+
+    fn bound_write(&mut self, deadline: Instant) -> Result<(), SessionError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(SessionError::ResponseDeadlineExceeded);
         }
         self.stream
-            .set_write_timeout(Some(deadline.saturating_duration_since(now)))
+            .set_write_timeout(Some(remaining))
             .map_err(|source| SessionError::Io {
                 operation: "set write timeout",
                 source,
-            })?;
-        self.stream
-            .write_all(bytes)
-            .and_then(|()| self.stream.flush())
-            .map_err(|source| SessionError::Io {
-                operation: "write carkit stream",
-                source,
-            })?;
+            })
+    }
+
+    fn transmit(&mut self, mut bytes: &[u8], deadline: Instant) -> Result<(), SessionError> {
+        let failed = |source| SessionError::Io {
+            operation: "write carkit stream",
+            source,
+        };
+        while !bytes.is_empty() {
+            match self.stream.write(bytes) {
+                Ok(0) => return Err(failed(io::ErrorKind::WriteZero.into())),
+                Ok(written) => bytes = &bytes[written..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(failed(error)),
+            }
+            self.bound_write(deadline)?;
+        }
+        loop {
+            match self.stream.flush() {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    self.bound_write(deadline)?;
+                }
+                Err(error) => return Err(failed(error)),
+            }
+        }
         if Instant::now() > deadline {
             return Err(SessionError::ResponseDeadlineExceeded);
         }
@@ -1273,6 +1350,16 @@ mod tests {
     struct FakeIoState {
         written: Vec<u8>,
         read_timeouts: Vec<Duration>,
+        write_timeouts: Vec<Duration>,
+        writes: VecDeque<WriteStep>,
+        flush_failure: Option<io::ErrorKind>,
+        fail_write_timeout: bool,
+    }
+
+    #[derive(Debug)]
+    enum WriteStep {
+        Accept(usize, Duration),
+        Fail(io::ErrorKind),
     }
 
     #[derive(Debug)]
@@ -1330,16 +1417,30 @@ mod tests {
 
     impl Write for FakeStream {
         fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-            self.state
+            let mut state = self
+                .state
                 .lock()
-                .map_err(|_| io::Error::other("poisoned fixture"))?
-                .written
-                .extend_from_slice(input);
-            Ok(input.len())
+                .map_err(|_| io::Error::other("poisoned fixture"))?;
+            let accepted = match state.writes.pop_front() {
+                Some(WriteStep::Accept(maximum, delay)) => {
+                    thread::sleep(delay);
+                    maximum.min(input.len())
+                }
+                Some(WriteStep::Fail(kind)) => return Err(kind.into()),
+                None => input.len(),
+            };
+            state.written.extend_from_slice(&input[..accepted]);
+            Ok(accepted)
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+            let failure = self
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("poisoned fixture"))?
+                .flush_failure
+                .take();
+            failure.map_or(Ok(()), |kind| Err(kind.into()))
         }
     }
 
@@ -1356,6 +1457,14 @@ mod tests {
 
         fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
             self.write_timeout = timeout.unwrap_or(Duration::from_secs(1));
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("poisoned fixture"))?;
+            state.write_timeouts.push(self.write_timeout);
+            if std::mem::take(&mut state.fail_write_timeout) {
+                return Err(io::Error::other("write timeout rejected"));
+            }
             Ok(())
         }
     }
@@ -1890,15 +1999,14 @@ mod tests {
             ReadStep::Timeout,
             ReadStep::Data(after_start.into_iter().collect()),
         ]);
-        let mut session = WiredCarkitSession::new_with_profile(
+        let mut session = WiredCarkitSession::new_wireless_with_timeouts(
             stream,
             FakeProvider,
             wireless_identification(),
+            wifi_configuration(),
             fast_timeouts(),
-            LinkProfile::Reliable,
         )
         .expect("session");
-        session.wifi_configuration = Some(wifi_configuration());
         session.run_setup().expect("setup");
         session.wait_for_wireless_carplay().expect("availability");
         session
@@ -2054,5 +2162,153 @@ mod tests {
             message_ids.push(frame.message_id);
         }
         message_ids
+    }
+
+    fn ready_session() -> (
+        WiredCarkitSession<FakeStream, FakeProvider>,
+        Arc<Mutex<FakeIoState>>,
+    ) {
+        let (stream, state) =
+            FakeStream::new([ReadStep::Data(successful_input(7).into_iter().collect())]);
+        let mut session = WiredCarkitSession::new_with_timeouts(
+            stream,
+            FakeProvider,
+            identification(),
+            SessionTimeouts {
+                write: Duration::from_millis(200),
+                ..fast_timeouts()
+            },
+        )
+        .expect("session");
+        session.run_setup().expect("setup");
+        session.wait_for_wired_carplay().expect("availability");
+        state.lock().expect("fixture").written.clear();
+        state.lock().expect("fixture").write_timeouts.clear();
+        (session, state)
+    }
+
+    fn wired_start_request() -> WiredCarPlayStartRequest {
+        WiredCarPlayStartRequest {
+            ip_addresses: vec!["fe80::1".parse().expect("address")],
+            port: 7000,
+            device_identifier: "00:11:22:33:44:55".to_owned(),
+            public_key: Some("receiver-public-key".to_owned()),
+            source_version: "1.0".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_write_that_never_started_keeps_the_sequence_and_can_be_retried() {
+        let (mut session, state) = ready_session();
+        let before = session.outgoing_sequence;
+        state.lock().expect("fixture").fail_write_timeout = true;
+        session
+            .start_wired_carplay(&wired_start_request())
+            .expect_err("write timeout setup");
+        assert_eq!(session.phase(), SessionPhase::ReadyForCarPlay);
+        assert_eq!(session.outgoing_sequence, before);
+        session
+            .start_wired_carplay(&wired_start_request())
+            .expect("retry");
+        let written = state.lock().expect("fixture").written.clone();
+        let (packet, _) = LinkPacket::decode_prefix(&written)
+            .expect("packet")
+            .expect("complete packet");
+        assert_eq!(packet.sequence, before.wrapping_add(1));
+    }
+
+    #[test]
+    fn incomplete_transfers_end_the_session() {
+        type Fault = fn(&mut FakeIoState);
+        let faults: [Fault; 3] = [
+            |state| {
+                state.writes.extend([
+                    WriteStep::Accept(3, Duration::ZERO),
+                    WriteStep::Fail(io::ErrorKind::TimedOut),
+                ]);
+            },
+            |state| state.flush_failure = Some(io::ErrorKind::BrokenPipe),
+            |state| {
+                state.writes.push_back(WriteStep::Accept(0, Duration::ZERO));
+            },
+        ];
+        for fault in faults {
+            let (mut session, state) = ready_session();
+            let before = session.outgoing_sequence;
+            fault(&mut state.lock().expect("fixture"));
+            session
+                .start_wired_carplay(&wired_start_request())
+                .expect_err("incomplete transfer");
+            assert_eq!(session.phase(), SessionPhase::Failed);
+            assert_eq!(session.outgoing_sequence, before);
+        }
+
+        let (mut session, state) = ready_session();
+        session.peer_max_packet_length = LINK_HEADER_LEN + 1 + 16;
+        let first = session.outgoing_sequence.wrapping_add(1);
+        state.lock().expect("fixture").writes.extend([
+            WriteStep::Accept(usize::MAX, Duration::ZERO),
+            WriteStep::Fail(io::ErrorKind::BrokenPipe),
+        ]);
+        session
+            .start_wired_carplay(&wired_start_request())
+            .expect_err("second fragment");
+        assert_eq!(session.phase(), SessionPhase::Failed);
+        assert_eq!(session.outgoing_sequence, first);
+    }
+
+    #[test]
+    fn partial_writes_share_one_deadline() {
+        let (mut session, state) = ready_session();
+        state.lock().expect("fixture").writes.extend([
+            WriteStep::Accept(4, Duration::from_millis(20)),
+            WriteStep::Fail(io::ErrorKind::Interrupted),
+            WriteStep::Accept(4, Duration::from_millis(20)),
+        ]);
+        session
+            .start_wired_carplay(&wired_start_request())
+            .expect("start within the deadline");
+        let timeouts = state.lock().expect("fixture").write_timeouts.clone();
+        assert!(timeouts.len() >= 4);
+        assert!(timeouts.windows(2).all(|pair| pair[1] < pair[0]));
+
+        let (mut session, state) = ready_session();
+        state
+            .lock()
+            .expect("fixture")
+            .writes
+            .push_back(WriteStep::Accept(4, Duration::from_millis(250)));
+        assert!(matches!(
+            session.start_wired_carplay(&wired_start_request()),
+            Err(SessionError::ResponseDeadlineExceeded)
+        ));
+        assert_eq!(state.lock().expect("fixture").written.len(), 4);
+    }
+
+    #[test]
+    fn setup_cannot_complete_after_its_deadline() {
+        let (stream, _state) =
+            FakeStream::new([ReadStep::Data(successful_input(7).into_iter().collect())]);
+        let mut session = WiredCarkitSession::new_with_timeouts(
+            stream,
+            FakeProvider,
+            identification(),
+            fast_timeouts(),
+        )
+        .expect("session");
+        session.negotiate_link().expect("negotiation");
+        for frame in [
+            CsmFrame::empty(IDENTIFICATION_ACCEPTED),
+            AuthenticationMessage::Succeeded.to_frame(),
+        ] {
+            session.queued_control.push_back(frame);
+        }
+        session.identification_state = IdentificationState::AwaitingResult;
+        session.timeouts.setup = Duration::from_nanos(1);
+        assert!(matches!(
+            session.complete_setup(),
+            Err(SessionError::SetupTimeout)
+        ));
+        assert_ne!(session.phase(), SessionPhase::ReadyForCarPlay);
     }
 }

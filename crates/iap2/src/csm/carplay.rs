@@ -1,3 +1,5 @@
+use std::fmt;
+
 use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{
@@ -95,13 +97,29 @@ pub struct WiredCarPlayStart {
     pub ip_addresses: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WirelessCarPlayStart {
     pub ssid: Option<String>,
     pub passphrase: Option<String>,
     pub channel: Option<u8>,
     pub ip_addresses: Vec<String>,
     pub security_type: Option<u8>,
+}
+
+impl fmt::Debug for WirelessCarPlayStart {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WirelessCarPlayStart")
+            .field("ssid", &self.ssid)
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[redacted]"),
+            )
+            .field("channel", &self.channel)
+            .field("ip_addresses", &self.ip_addresses)
+            .field("security_type", &self.security_type)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,5 +306,28 @@ mod tests {
                 usb_transport_identifier: "usb-carkit".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn debug_output_redacts_the_wifi_passphrase() {
+        let wireless = WirelessCarPlayStart {
+            ssid: Some("Car".to_owned()),
+            passphrase: Some("correct-horse".to_owned()),
+            channel: Some(36),
+            ip_addresses: Vec::new(),
+            security_type: None,
+        };
+        let session = CarPlayStartSession {
+            wired: None,
+            wireless: Some(wireless.clone()),
+            port: None,
+            device_identifier: None,
+            public_key: None,
+            source_version: None,
+        };
+        for output in [format!("{wireless:?}"), format!("{session:?}")] {
+            assert!(output.contains("[redacted]"));
+            assert!(!output.contains("correct-horse"));
+        }
     }
 }

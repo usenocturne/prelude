@@ -628,7 +628,7 @@ pub struct Session<T> {
     microphone_queue: VecDeque<QueuedMicrophoneFrame>,
     night_mode: Option<bool>,
     video_codec: VideoCodec,
-    bluetooth_pairing_pending: bool,
+    bluetooth_pairings_pending: usize,
     disconnected_emitted: bool,
     trace: SessionTrace,
     link: LinkWindow,
@@ -676,7 +676,7 @@ impl<T: Read + Write + Send> Session<T> {
             microphone_queue: VecDeque::new(),
             night_mode: None,
             video_codec: VideoCodec::H264,
-            bluetooth_pairing_pending: false,
+            bluetooth_pairings_pending: 0,
             disconnected_emitted: false,
             trace: SessionTrace::default(),
             link: LinkWindow::default(),
@@ -861,8 +861,12 @@ impl<T: Read + Write + Send> Session<T> {
         self.night_mode
     }
 
+    fn is_ending(&self) -> bool {
+        matches!(self.state, SessionState::Closing | SessionState::Closed)
+    }
+
     pub fn set_night_mode(&mut self, enabled: bool) -> Result<bool> {
-        if self.night_mode.is_none() {
+        if self.night_mode.is_none() || self.is_ending() {
             return Ok(false);
         }
         if self.night_mode == Some(enabled) {
@@ -879,12 +883,15 @@ impl<T: Read + Write + Send> Session<T> {
     }
 
     pub fn answer_bluetooth_pairing(&mut self, already_paired: bool) -> Result<()> {
-        if !self.bluetooth_pairing_pending {
-            return Err(Error::InvalidState {
-                operation: "answering a Bluetooth pairing request the phone never sent",
-            });
+        if self.is_ending() {
+            return Ok(());
         }
-        self.bluetooth_pairing_pending = false;
+        self.bluetooth_pairings_pending =
+            self.bluetooth_pairings_pending
+                .checked_sub(1)
+                .ok_or(Error::InvalidState {
+                    operation: "answering a Bluetooth pairing request the phone never sent",
+                })?;
         self.send_encrypted(
             channel::BLUETOOTH,
             FLAG_ENCRYPTED_SIGNAL,
@@ -898,6 +905,9 @@ impl<T: Read + Write + Send> Session<T> {
             return Err(Error::InvalidState {
                 operation: "sending a Bluetooth passkey without advertising Bluetooth",
             });
+        }
+        if self.is_ending() {
+            return Ok(());
         }
         self.send_encrypted(
             channel::BLUETOOTH,
@@ -1240,6 +1250,15 @@ impl<T: Read + Write + Send> Session<T> {
             });
             self.link.record_video(assembly, reads);
         }
+        if self.state == SessionState::Closing
+            && !(channel_id == channel::CONTROL
+                && matches!(
+                    message_id,
+                    message::SHUTDOWN_REQUEST | message::SHUTDOWN_RESPONSE
+                ))
+        {
+            return Ok(Vec::new());
+        }
         if channel_id == channel::CONTROL {
             return self.handle_control(message_id, payload, now);
         }
@@ -1564,6 +1583,14 @@ impl<T: Read + Write + Send> Session<T> {
     fn handle_video(&mut self, message_id: u16, payload: &[u8]) -> Result<Vec<Event>> {
         match message_id {
             message::AV_SETUP_REQUEST => {
+                if !matches!(
+                    self.state,
+                    SessionState::ChannelSetup | SessionState::Running
+                ) {
+                    return Err(Error::InvalidMessage(
+                        "video setup arrived before service discovery",
+                    ));
+                }
                 let setup: Setup = decode("video setup request", payload)?;
                 let advertised = self.video_codec.media_codec_type();
                 if setup.media_codec_type != Some(advertised) {
@@ -1716,7 +1743,7 @@ impl<T: Read + Write + Send> Session<T> {
         let phone_address = request
             .phone_address
             .filter(|address| address.len() <= MAX_PHONE_ADDRESS_BYTES);
-        self.bluetooth_pairing_pending = true;
+        self.bluetooth_pairings_pending = self.bluetooth_pairings_pending.saturating_add(1);
         Ok(vec![Event::BluetoothPairing { phone_address }])
     }
 
@@ -4067,6 +4094,105 @@ mod tests {
                 .tick(now + Duration::from_secs(2))
                 .expect("repeat")
                 .is_empty()
+        );
+    }
+
+    fn pairing_request(phone: &mut PhoneTls) -> Vec<u8> {
+        phone.encrypted_frames(
+            channel::BLUETOOTH,
+            message::BLUETOOTH_PAIRING_REQUEST,
+            &BluetoothPairingRequest {
+                phone_address: Some("F0:5C:77:12:34:56".to_owned()),
+                pairing_method: Some(2),
+            }
+            .encode_to_vec(),
+        )
+    }
+
+    fn video_setup_request(phone: &mut PhoneTls) -> Vec<u8> {
+        phone.encrypted_frames(
+            channel::VIDEO,
+            message::AV_SETUP_REQUEST,
+            &Setup {
+                media_codec_type: Some(VideoCodec::H264.media_codec_type()),
+            }
+            .encode_to_vec(),
+        )
+    }
+
+    #[test]
+    fn every_pairing_request_gets_one_answer_and_extras_are_rejected() {
+        let (mut session, mut phone, now) = running_session();
+        session.config.bluetooth_address = Some("30:E3:D6:03:96:1E".to_owned());
+        let requests = [pairing_request(&mut phone), pairing_request(&mut phone)].concat();
+        let events = session.ingest_at(&requests, now).expect("requests");
+        assert_eq!(events.len(), 2);
+        drain_hu_messages(&mut session, &mut phone);
+        session.answer_bluetooth_pairing(true).expect("first");
+        session.answer_bluetooth_pairing(true).expect("second");
+        assert!(session.answer_bluetooth_pairing(true).is_err());
+        assert_eq!(drain_hu_messages(&mut session, &mut phone).len(), 2);
+    }
+
+    #[test]
+    fn video_setup_needs_discovery_and_connects_once() {
+        let (mut session, mut phone, now) = secure_session(ProtocolVersion::PREFERRED);
+        let early = video_setup_request(&mut phone);
+        assert!(session.ingest_at(&early, now).is_err());
+
+        let (mut session, mut phone, now) = running_session();
+        let again = video_setup_request(&mut phone);
+        assert!(session.ingest_at(&again, now).expect("re-setup").is_empty());
+        assert_eq!(session.state(), SessionState::Running);
+    }
+
+    #[test]
+    fn a_closing_session_ignores_late_traffic_and_keeps_its_deadline() {
+        let (mut session, mut phone, now) = running_session();
+        session.config.bluetooth_address = Some("30:E3:D6:03:96:1E".to_owned());
+        session.night_mode = Some(false);
+        let pairing = pairing_request(&mut phone);
+        session.ingest_at(&pairing, now).expect("pairing");
+        session.request_shutdown_at(1, now).expect("shutdown");
+        drain_hu_messages(&mut session, &mut phone);
+
+        let late = [video_setup_request(&mut phone), pairing_request(&mut phone)].concat();
+        assert!(session.ingest_at(&late, now).expect("late").is_empty());
+        assert!(!session.set_night_mode(true).expect("late ambient"));
+        session
+            .answer_bluetooth_pairing(false)
+            .expect("late answer");
+        session.send_bluetooth_passkey(1).expect("late passkey");
+        assert_eq!(session.state(), SessionState::Closing);
+        assert!(session.transport.written.is_empty());
+
+        let mut mixed = video_setup_request(&mut phone);
+        mixed.extend(phone.encrypted_frames(
+            channel::CONTROL,
+            message::SHUTDOWN_REQUEST,
+            &ShutdownRequest { reason: Some(1) }.encode_to_vec(),
+        ));
+        assert_eq!(
+            session.ingest_at(&mixed, now).expect("peer shutdown"),
+            [Event::Disconnected {
+                reason: DisconnectReason::PeerShutdown
+            }]
+        );
+        session.transport.take_written();
+        assert!(!session.set_night_mode(true).expect("closed ambient"));
+        assert!(session.transport.written.is_empty());
+
+        let (mut session, mut phone, now) = running_session();
+        session.request_shutdown_at(1, now).expect("shutdown");
+        let late = video_setup_request(&mut phone);
+        session.ingest_at(&late, now).expect("late setup");
+        assert_eq!(
+            session
+                .tick(now + Duration::from_secs(1))
+                .expect("deadline"),
+            [Event::Disconnected {
+                reason: DisconnectReason::LocalShutdown
+            }]
         );
     }
 }

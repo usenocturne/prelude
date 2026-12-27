@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -13,7 +13,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video::{VideoFrameExt, VideoFrameRef, VideoInfo};
 
 use super::{
-    PCM_INPUT_CHANNELS, PCM_INPUT_SAMPLE_RATE, PcmInput, caps_without_unsupported_colorimetry,
+    PCM_INPUT_CHANNELS, PCM_INPUT_SAMPLE_RATE, PcmRoute, caps_without_unsupported_colorimetry,
     gst_error, make, set_checked,
 };
 use crate::{Error, LinuxDisplayHandle, Result};
@@ -25,6 +25,7 @@ const SCALER_THREADS: u32 = 2;
 const RESUME_PERCENT: u8 = 50;
 const CLOCK_ALIGNMENT_THRESHOLD: gst::ClockTime = gst::ClockTime::from_seconds(1);
 const CLOCK_ALIGNMENT_MARGIN: gst::ClockTime = gst::ClockTime::from_mseconds(100);
+const MAXIMUM_SEEK_SECONDS: f64 = 1e9;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct UrlPlayerStatus {
@@ -60,6 +61,20 @@ struct Shared {
 }
 
 impl Shared {
+    fn seek_when_ready(&mut self, seconds: f64) -> Option<f64> {
+        if self.ready {
+            Some(seconds)
+        } else {
+            self.pending_seek = Some(seconds);
+            None
+        }
+    }
+
+    fn finish_async_change(&mut self) -> Option<f64> {
+        self.ready = true;
+        self.pending_seek.take()
+    }
+
     fn target_state(&self) -> gst::State {
         if self.wanted_playing && !self.filling {
             gst::State::Playing
@@ -69,7 +84,9 @@ impl Shared {
     }
 
     fn update_filling(&mut self, starved: bool) -> bool {
-        let percent = self.buffered_percent.unwrap_or(100);
+        let Some(percent) = self.buffered_percent else {
+            return false;
+        };
         let filling = if !self.started {
             percent < 100
         } else if self.filling {
@@ -82,11 +99,63 @@ impl Shared {
     }
 }
 
-pub struct UrlVideoPlayer {
+struct Playback {
     pipeline: gst::Pipeline,
+    shared: Mutex<Shared>,
+    stopped: AtomicBool,
+    commands: Mutex<()>,
+}
+
+impl Playback {
+    fn command(&self) -> Option<MutexGuard<'_, ()>> {
+        let command = self.commands.lock().unwrap_or_else(PoisonError::into_inner);
+        (!self.stopped.load(Ordering::Acquire)).then_some(command)
+    }
+
+    fn apply_target_state(&self, update: impl FnOnce(&mut Shared)) {
+        let Some(_command) = self.command() else {
+            return;
+        };
+        let target = {
+            let Ok(mut shared) = self.shared.lock() else {
+                return;
+            };
+            update(&mut shared);
+            shared.target_state()
+        };
+        if let Err(error) = self.pipeline.set_state(target) {
+            tracing::warn!(?error, "the URL video refused a play state change");
+        }
+    }
+
+    fn apply_seek(&self, seek: impl FnOnce(&mut Shared) -> Option<f64>) {
+        let Some(_command) = self.command() else {
+            return;
+        };
+        let seconds = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut shared| seek(&mut shared));
+        if let Some(seconds) = seconds {
+            seek_pipeline(&self.pipeline, seconds);
+        }
+    }
+
+    fn take_pending_seek(&self) -> Option<f64> {
+        self.shared.lock().ok()?.pending_seek.take()
+    }
+
+    fn stop(&self) {
+        let _command = self.commands.lock().unwrap_or_else(PoisonError::into_inner);
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+pub struct UrlVideoPlayer {
+    playback: Arc<Playback>,
     volume: gst::Element,
-    shared: Arc<Mutex<Shared>>,
-    stopped: Arc<AtomicBool>,
     bus_worker: Option<JoinHandle<()>>,
     display: LinuxDisplayHandle,
     display_source: u64,
@@ -107,7 +176,7 @@ impl UrlVideoPlayer {
         start_seconds: f64,
         muted: bool,
         display: LinuxDisplayHandle,
-        audio: Option<PcmInput>,
+        audio: Option<PcmRoute>,
     ) -> Result<Self> {
         gst::init()
             .map_err(|error| Error::Backend(format!("cannot initialize GStreamer: {error}")))?;
@@ -123,7 +192,7 @@ impl UrlVideoPlayer {
         set_checked(&source, "uri", url)?;
         let video_offset = audio
             .as_ref()
-            .map_or(Duration::ZERO, PcmInput::output_latency);
+            .map_or(Duration::ZERO, PcmRoute::output_latency);
         let display_source = display.register_video_source()?;
         let counters = Arc::new(Counters::default());
         let built = (|| {
@@ -156,39 +225,33 @@ impl UrlVideoPlayer {
                 return Err(error);
             }
         };
-        let shared = Arc::new(Mutex::new(Shared {
-            pending_seek: (start_seconds > 0.0).then_some(start_seconds),
-            ..Shared::default()
-        }));
-        let stopped = Arc::new(AtomicBool::new(false));
         let bus = pipeline
             .bus()
             .ok_or_else(|| Error::Backend("the URL video pipeline has no bus".to_owned()))?;
-        let worker_pipeline = pipeline.clone();
-        let worker_shared = Arc::clone(&shared);
-        let worker_stopped = Arc::clone(&stopped);
+        let playback = Arc::new(Playback {
+            pipeline,
+            shared: Mutex::new(Shared {
+                pending_seek: (start_seconds > 0.0).then_some(start_seconds),
+                ..Shared::default()
+            }),
+            stopped: AtomicBool::new(false),
+            commands: Mutex::new(()),
+        });
+        start_at_pending_position(&playback);
+        let worker_playback = Arc::clone(&playback);
         let bus_worker = thread::Builder::new()
             .name("prelude-url-video".to_owned())
-            .spawn(move || {
-                watch_bus(
-                    &bus,
-                    &worker_pipeline,
-                    &worker_shared,
-                    &worker_stopped,
-                    &counters,
-                );
-            })
+            .spawn(move || watch_bus(&bus, &worker_playback, &counters))
             .map_err(|error| Error::Backend(format!("cannot watch the URL video bus: {error}")))?;
         let player = Self {
-            pipeline,
+            playback,
             volume,
-            shared,
-            stopped,
             bus_worker: Some(bus_worker),
             display,
             display_source,
         };
         player
+            .playback
             .pipeline
             .set_state(gst::State::Paused)
             .map_err(|error| Error::Backend(format!("cannot preroll the URL video: {error:?}")))?;
@@ -196,44 +259,36 @@ impl UrlVideoPlayer {
     }
 
     pub fn set_playing(&self, playing: bool) {
-        let target = {
-            let Ok(mut shared) = self.shared.lock() else {
-                return;
-            };
-            shared.wanted_playing = playing;
-            shared.target_state()
-        };
-        if let Err(error) = self.pipeline.set_state(target) {
-            tracing::warn!(?error, "the URL video refused a play state change");
-        }
+        self.playback
+            .apply_target_state(|shared| shared.wanted_playing = playing);
     }
 
     pub fn seek(&self, seconds: f64) {
-        let ready = self.shared.lock().is_ok_and(|shared| shared.ready);
-        if !ready {
-            if let Ok(mut shared) = self.shared.lock() {
-                shared.pending_seek = Some(seconds);
-            }
-            return;
-        }
-        seek_pipeline(&self.pipeline, seconds);
+        self.playback
+            .apply_seek(|shared| shared.seek_when_ready(seconds));
     }
 
     pub fn set_muted(&self, muted: bool) {
         self.volume.set_property("mute", muted);
     }
 
+    pub fn has_failed(&self) -> bool {
+        self.playback
+            .shared
+            .lock()
+            .map_or(true, |shared| shared.failed)
+    }
+
     pub fn status(&self) -> UrlPlayerStatus {
-        let position_seconds = self
-            .pipeline
+        let pipeline = &self.playback.pipeline;
+        let position_seconds = pipeline
             .query_position::<gst::ClockTime>()
             .map(|position| position.nseconds() as f64 / 1e9);
-        let duration_seconds = self
-            .pipeline
+        let duration_seconds = pipeline
             .query_duration::<gst::ClockTime>()
             .map(|duration| duration.nseconds() as f64 / 1e9);
-        let playing = self.pipeline.current_state() == gst::State::Playing;
-        let Ok(shared) = self.shared.lock() else {
+        let playing = pipeline.current_state() == gst::State::Playing;
+        let Ok(shared) = self.playback.shared.lock() else {
             return UrlPlayerStatus {
                 failed: true,
                 ..UrlPlayerStatus::default()
@@ -253,8 +308,7 @@ impl UrlVideoPlayer {
 
 impl Drop for UrlVideoPlayer {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        let _ = self.pipeline.set_state(gst::State::Null);
+        self.playback.stop();
         if let Some(worker) = self.bus_worker.take() {
             let _ = worker.join();
         }
@@ -411,6 +465,52 @@ fn adapt_hardware_decoders(pipeline: &gst::Pipeline) {
     });
 }
 
+fn start_at_pending_position(playback: &Arc<Playback>) {
+    let weak = Arc::downgrade(playback);
+    playback
+        .pipeline
+        .connect_deep_element_added(move |_, _, element| {
+            let (Some(playback), Some(factory)) = (weak.upgrade(), element.factory()) else {
+                return;
+            };
+            if factory.name().starts_with("hlsdemux") {
+                playback.take_pending_seek();
+            } else if factory
+                .has_type(gst::ElementFactoryType::DECODER | gst::ElementFactoryType::MEDIA_VIDEO)
+                && let Some(sink) = element.static_pad("sink")
+            {
+                seek_before_decoding(&sink, &playback);
+            }
+        });
+}
+
+fn seek_before_decoding(sink: &gst::Pad, playback: &Arc<Playback>) {
+    let weak = Arc::downgrade(playback);
+    sink.add_probe(
+        gst::PadProbeType::BLOCK | gst::PadProbeType::BUFFER,
+        move |pad, info| {
+            let Some(playback) = weak.upgrade() else {
+                return gst::PadProbeReturn::Remove;
+            };
+            let Some(seconds) = playback.take_pending_seek() else {
+                return gst::PadProbeReturn::Remove;
+            };
+            let (pad, probe) = (pad.clone(), info.id.take());
+            playback.pipeline.call_async(move |_| {
+                if pad.push_event(seek_event(seconds)) {
+                    tracing::info!(seconds, "CarPlay video starts part way in");
+                    return;
+                }
+                tracing::warn!(seconds, "the URL video cannot start part way in");
+                if let Some(probe) = probe {
+                    pad.remove_probe(probe);
+                }
+            });
+            gst::PadProbeReturn::Ok
+        },
+    );
+}
+
 fn keep_presentation_times(sink: &gst::Pad) {
     sink.add_probe(gst::PadProbeType::BUFFER, |_, info| {
         if let Some(gst::PadProbeData::Buffer(buffer)) = info.data.as_mut()
@@ -501,7 +601,7 @@ fn install_video_renderer(
     );
 }
 
-fn install_audio_forwarder(appsink: &gst_app::AppSink, audio: PcmInput, counters: Arc<Counters>) {
+fn install_audio_forwarder(appsink: &gst_app::AppSink, audio: PcmRoute, counters: Arc<Counters>) {
     appsink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
@@ -569,14 +669,14 @@ fn render(sample: &gst::Sample, display: &LinuxDisplayHandle, display_source: u6
     display.submit_video_for_source(display_source, packed)
 }
 
-fn watch_bus(
-    bus: &gst::Bus,
-    pipeline: &gst::Pipeline,
-    shared: &Mutex<Shared>,
-    stopped: &AtomicBool,
-    counters: &Counters,
-) {
+fn watch_bus(bus: &gst::Bus, playback: &Playback, counters: &Counters) {
     use gst::MessageView;
+    let Playback {
+        pipeline,
+        shared,
+        stopped,
+        ..
+    } = playback;
     let mut next_status = Instant::now() + STATUS_INTERVAL;
     while !stopped.load(Ordering::Acquire) {
         if Instant::now() >= next_status {
@@ -584,6 +684,9 @@ fn watch_bus(
             log_status(pipeline, shared, counters);
         }
         let message = bus.timed_pop(BUS_POLL);
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
         let Ok(mut state) = shared.lock() else {
             return;
         };
@@ -598,44 +701,39 @@ fn watch_bus(
                 ?target,
                 "CarPlay video buffering changed"
             );
-            pipeline.call_async(move |pipeline| {
-                let _ = pipeline.set_state(target);
-            });
+            drop(state);
+            playback.apply_target_state(|_| {});
+        } else {
+            drop(state);
         }
         let Some(message) = message else {
             continue;
         };
         match message.view() {
             MessageView::Error(error) => {
-                state.failed = true;
+                if let Ok(mut state) = shared.lock() {
+                    state.failed = true;
+                }
                 tracing::warn!(
-                    error = %error.error(),
-                    debug = ?error.debug(),
+                    error = without_urls(error.error().message()),
+                    debug = error.debug().map(|debug| without_urls(&debug)),
                     "CarPlay video playback failed"
                 );
             }
             MessageView::Warning(warning) => {
                 tracing::warn!(
-                    warning = %warning.error(),
-                    debug = ?warning.debug(),
+                    warning = without_urls(warning.error().message()),
+                    debug = warning.debug().map(|debug| without_urls(&debug)),
                     "CarPlay video playback warning"
                 );
             }
             MessageView::Eos(_) => {
-                state.ended = true;
+                if let Ok(mut state) = shared.lock() {
+                    state.ended = true;
+                }
                 tracing::info!("CarPlay video reached its end");
             }
-            MessageView::AsyncDone(_) => {
-                state.ready = true;
-                if let Some(seconds) = state.pending_seek.take() {
-                    drop(state);
-                    pipeline.call_async(move |pipeline| {
-                        if let Some(pipeline) = pipeline.downcast_ref::<gst::Pipeline>() {
-                            seek_pipeline(pipeline, seconds);
-                        }
-                    });
-                }
-            }
+            MessageView::AsyncDone(_) => playback.apply_seek(Shared::finish_async_change),
             _ => {}
         }
     }
@@ -761,13 +859,34 @@ fn log_status(pipeline: &gst::Pipeline, shared: &Mutex<Shared>, counters: &Count
     );
 }
 
+fn seek_event(seconds: f64) -> gst::Event {
+    let target = seconds.clamp(0.0, MAXIMUM_SEEK_SECONDS) * 1e9;
+    gst::event::Seek::new(
+        1.0,
+        gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+        gst::SeekType::Set,
+        gst::ClockTime::from_nseconds(target as u64),
+        gst::SeekType::None,
+        gst::ClockTime::NONE,
+    )
+}
+
 fn seek_pipeline(pipeline: &gst::Pipeline, seconds: f64) {
-    let target = gst::ClockTime::from_nseconds((seconds.max(0.0) * 1e9) as u64);
-    if let Err(error) =
-        pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, target)
-    {
-        tracing::warn!(%error, seconds, "the URL video refused a seek");
+    if !pipeline.send_event(seek_event(seconds)) {
+        tracing::warn!(seconds, "the URL video refused a seek");
     }
+}
+
+fn without_urls(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace)
+        .map(|word| {
+            if word.contains("://") || word.contains("/~/") {
+                "[url] "
+            } else {
+                word
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -780,6 +899,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::PcmInput;
 
     const REQUIRED: [&str; 9] = [
         "x264enc",
@@ -850,17 +970,33 @@ mod tests {
                         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         return;
                     };
-                    let kind = if path.ends_with(".m3u8") {
-                        "application/vnd.apple.mpegurl"
-                    } else {
-                        "video/mp2t"
+                    let kind = match file.extension().and_then(|kind| kind.to_str()) {
+                        Some("m3u8") => "application/vnd.apple.mpegurl",
+                        Some("mp4") => "video/mp4",
+                        _ => "video/mp2t",
                     };
+                    let start = request
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("range: bytes=")
+                                .map(str::to_owned)
+                        })
+                        .and_then(|range| range.split('-').next()?.parse::<usize>().ok());
+                    let (status, range) = start.map_or(("200 OK", String::new()), |start| {
+                        let total = body.len();
+                        (
+                            "206 Partial Content",
+                            format!("Content-Range: bytes {start}-{}/{total}\r\n", total - 1),
+                        )
+                    });
+                    let body = &body[start.unwrap_or(0)..];
                     let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nAccept-Ranges: bytes\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(&body);
+                    let _ = stream.write_all(body);
                 });
             }
         });
@@ -896,7 +1032,7 @@ mod tests {
         write_hls(directory.path(), true);
         let port = serve(directory.path().to_path_buf());
         let mixer = mixer();
-        let audio = PcmInput::attach(&mixer).expect("mixer input");
+        let audio = PcmRoute::new(PcmInput::attach(&mixer).expect("mixer input"));
         let display = LinuxDisplayHandle::detached_for_test();
         let player = UrlVideoPlayer::start(
             &format!("http://127.0.0.1:{port}/index.m3u8"),
@@ -1027,7 +1163,7 @@ mod tests {
         write_hls(directory.path(), false);
         let port = serve(directory.path().to_path_buf());
         let mixer = mixer();
-        let audio = PcmInput::attach(&mixer).expect("mixer input");
+        let audio = PcmRoute::new(PcmInput::attach(&mixer).expect("mixer input"));
         let display = LinuxDisplayHandle::detached_for_test();
         let player = UrlVideoPlayer::start(
             &format!("http://127.0.0.1:{port}/index.m3u8"),
@@ -1053,5 +1189,138 @@ mod tests {
         assert!(display.latest_video_for_test().is_some());
         drop(player);
         mixer.set_state(gst::State::Null).expect("stop mixer");
+    }
+
+    #[test]
+    fn an_unreported_buffer_is_not_a_full_one() {
+        let mut state = Shared::default();
+        assert!(!state.update_filling(true));
+        assert!(!state.started);
+        state.buffered_percent = Some(60);
+        assert!(state.update_filling(true));
+        assert!(state.filling, "the first fill still waits for 100%");
+        state.buffered_percent = Some(100);
+        assert!(state.update_filling(false));
+        assert!(!state.filling);
+    }
+
+    #[test]
+    fn a_seek_around_the_preroll_happens_once() {
+        let mut early = Shared::default();
+        assert_eq!(early.seek_when_ready(12.0), None);
+        assert_eq!(early.finish_async_change(), Some(12.0));
+        assert_eq!(early.finish_async_change(), None);
+
+        let mut late = Shared::default();
+        assert_eq!(late.finish_async_change(), None);
+        assert_eq!(late.seek_when_ready(12.0), Some(12.0));
+        assert_eq!(late.finish_async_change(), None);
+    }
+
+    #[test]
+    fn a_late_buffering_update_cannot_restart_paused_or_closed_playback() {
+        gst::init().expect("GStreamer");
+        let playback = Playback {
+            pipeline: gst::Pipeline::new(),
+            shared: Mutex::default(),
+            stopped: AtomicBool::new(false),
+            commands: Mutex::default(),
+        };
+        let state = || playback.pipeline.state(gst::ClockTime::from_seconds(5)).1;
+        playback.apply_target_state(|shared| shared.wanted_playing = true);
+        assert_eq!(state(), gst::State::Playing);
+        playback.apply_target_state(|shared| shared.wanted_playing = false);
+        playback.apply_target_state(|_| {});
+        assert_eq!(state(), gst::State::Paused);
+        playback.apply_target_state(|shared| shared.wanted_playing = true);
+        playback.stop();
+        playback.apply_target_state(|_| {});
+        playback.apply_seek(|shared| shared.seek_when_ready(1.0));
+        assert_eq!(state(), gst::State::Null);
+    }
+
+    #[test]
+    fn a_progressive_file_starts_at_the_requested_time() {
+        gst::init().expect("GStreamer");
+        let missing = missing_elements();
+        if !missing.is_empty() || gst::ElementFactory::find("qtmux").is_none() {
+            eprintln!("SKIP URL video integration: missing {missing:?} or qtmux");
+            return;
+        }
+        let directory = tempfile::tempdir().expect("directory");
+        let writer = gst::parse::launch(&format!(
+            "videotestsrc num-buffers=600 ! video/x-raw,width=320,height=180,framerate=30/1 ! \
+             x264enc tune=zerolatency key-int-max=30 bitrate=300 ! h264parse ! mux. \
+             audiotestsrc num-buffers=938 samplesperbuffer=1024 ! audio/x-raw,rate=48000,channels=2 ! \
+             avenc_aac ! aacparse ! mux. \
+             qtmux name=mux faststart=true ! filesink location={}/clip.mp4",
+            directory.path().display()
+        ))
+        .expect("MP4 writer");
+        writer.set_state(gst::State::Playing).expect("write MP4");
+        let finished = writer.bus().expect("bus").timed_pop_filtered(
+            gst::ClockTime::from_seconds(60),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        writer.set_state(gst::State::Null).expect("stop writer");
+        assert!(finished.is_some_and(|message| message.type_() == gst::MessageType::Eos));
+        let port = serve(directory.path().to_path_buf());
+        let display = LinuxDisplayHandle::detached_for_test();
+        let player = UrlVideoPlayer::start(
+            &format!("http://127.0.0.1:{port}/clip.mp4"),
+            12.0,
+            false,
+            display.clone(),
+            None,
+        )
+        .expect("player");
+        player.set_playing(true);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut first = None;
+        while Instant::now() < deadline {
+            let status = player.status();
+            assert!(!status.failed, "playback failed");
+            if display.latest_video_for_test().is_some() {
+                let position = status.position_seconds.unwrap_or(0.0);
+                let first = *first.get_or_insert(position);
+                if position >= first + 1.0 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let first = first.expect("a frame reached the display");
+        assert!((11.0..14.0).contains(&first), "started at {first}");
+        let position = player.status().position_seconds.unwrap_or(0.0);
+        assert!(position >= first + 1.0, "playback advances after the start");
+    }
+
+    #[test]
+    fn logged_errors_carry_no_urls() {
+        assert_eq!(
+            without_urls("open http://127.0.0.1/~/https/h/x?token=a failed, /~/https/h/y?t=b"),
+            "open [url] failed, [url] "
+        );
+    }
+
+    #[test]
+    fn video_pcm_follows_a_replaced_mixer() {
+        gst::init().expect("GStreamer");
+        if gst::ElementFactory::find("audiomixer").is_none() {
+            eprintln!("SKIP video PCM route: missing audiomixer");
+            return;
+        }
+        let (old, new) = (mixer(), mixer());
+        let route = PcmRoute::new(PcmInput::attach(&old).expect("old mixer input"));
+        let renderer = route.clone();
+        route.disconnect();
+        assert!(old.by_name("video-pcm-source").is_none());
+        renderer.push(&[0; 4]).expect("silence between mixers");
+        route.connect(PcmInput::attach(&new).expect("new mixer input"));
+        renderer.push(&[0; 4]).expect("new mixer accepts PCM");
+        assert!(new.by_name("video-pcm-source").is_some());
+        for pipeline in [old, new] {
+            pipeline.set_state(gst::State::Null).expect("stop mixer");
+        }
     }
 }

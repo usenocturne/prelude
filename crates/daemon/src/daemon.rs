@@ -125,7 +125,53 @@ impl<D: ProjectionDeviceDiscovery, P: ProjectionRuntime> Daemon<D, P> {
     }
 
     pub fn poll(&mut self) -> Result<DiagnosticSnapshot> {
-        let projection_required = self.config.projection.mode != ProjectionMode::Disabled;
+        self.observe();
+        let projection_required = self.projection_required();
+        self.write_audio_status()?;
+        if let Err(error) = self.heartbeat.write() {
+            self.health.set(
+                "daemon_heartbeat",
+                projection_required,
+                HealthState::Failed,
+                error.to_string(),
+            );
+            return Err(error);
+        }
+        self.health.set(
+            "daemon_heartbeat",
+            projection_required,
+            HealthState::Ready,
+            format!("updated {}", self.heartbeat.path().display()),
+        );
+        Ok(self.diagnostics.snapshot(&self.health))
+    }
+
+    pub fn diagnose(&mut self) -> DiagnosticSnapshot {
+        self.observe();
+        self.health.set(
+            "daemon_heartbeat",
+            false,
+            HealthState::Disabled,
+            "diagnostic scans do not refresh the service heartbeat".to_owned(),
+        );
+        self.diagnostics.snapshot(&self.health)
+    }
+
+    fn projection_required(&self) -> bool {
+        self.config.projection.mode != ProjectionMode::Disabled
+    }
+
+    fn write_audio_status(&mut self) -> Result<()> {
+        self.audio_status
+            .write(&self.projection.audio_status())
+            .map_err(|error| Error::AudioStatus {
+                path: self.audio_status.path().to_path_buf(),
+                detail: error.to_string(),
+            })
+    }
+
+    fn observe(&mut self) {
+        let projection_required = self.projection_required();
         match self.discovery.scan() {
             Ok(mut devices) => {
                 let holds_usb_session = self.projection.holds_usb_session();
@@ -277,29 +323,6 @@ impl<D: ProjectionDeviceDiscovery, P: ProjectionRuntime> Daemon<D, P> {
             },
         );
         self.update_media_health(projection_required, probe.capabilities);
-        let audio_status = self.projection.audio_status();
-        self.audio_status
-            .write(&audio_status)
-            .map_err(|error| Error::AudioStatus {
-                path: self.audio_status.path().to_path_buf(),
-                detail: error.to_string(),
-            })?;
-        if let Err(error) = self.heartbeat.write() {
-            self.health.set(
-                "daemon_heartbeat",
-                projection_required,
-                HealthState::Failed,
-                error.to_string(),
-            );
-            return Err(error);
-        }
-        self.health.set(
-            "daemon_heartbeat",
-            projection_required,
-            HealthState::Ready,
-            format!("updated {}", self.heartbeat.path().display()),
-        );
-        Ok(self.diagnostics.snapshot(&self.health))
     }
 
     pub fn start(&mut self) -> Result<()> {
@@ -331,22 +354,31 @@ impl<D: ProjectionDeviceDiscovery, P: ProjectionRuntime> Daemon<D, P> {
             return Ok(());
         }
         self.projection.stop()?;
-        self.audio_status
-            .write(&self.projection.audio_status())
-            .map_err(|error| Error::AudioStatus {
-                path: self.audio_status.path().to_path_buf(),
-                detail: error.to_string(),
-            })
+        self.write_audio_status()
+    }
+
+    pub fn release_projection(&mut self) -> Result<()> {
+        if self.config.projection.mode == ProjectionMode::Disabled {
+            return Ok(());
+        }
+        self.projection.stop()?;
+        if let Err(error) = self.write_audio_status() {
+            tracing::warn!(%error, "publishing the stopped audio status failed");
+        }
+        Ok(())
     }
 
     pub fn choose_wireless(&mut self) -> Result<()> {
-        self.discovery.choose_wireless();
-        if self.devices.iter().any(|device| !device.is_wireless()) {
+        let holds_usb = self.usb_session
+            || self.projection.holds_usb_session()
+            || self.devices.iter().any(|device| !device.is_wireless());
+        if holds_usb {
+            self.release_projection()?;
             self.devices.clear();
             self.usb_session = false;
             self.usb_restart_until = None;
-            self.stop()?;
         }
+        self.discovery.choose_wireless(holds_usb);
         Ok(())
     }
 
@@ -986,5 +1018,88 @@ mod tests {
         assert!(!ready.load(Ordering::SeqCst));
         assert!(daemon.maintain_projection().expect("connect replacement"));
         assert_eq!(replacement_starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[derive(Debug)]
+    struct StubbornUsbRuntime {
+        stop_fails: Arc<AtomicBool>,
+        stops: Arc<AtomicUsize>,
+    }
+
+    impl ProjectionRuntime for StubbornUsbRuntime {
+        fn probe(&mut self) -> RuntimeProbe {
+            UnsupportedProjectionRuntime.probe()
+        }
+
+        fn start(&mut self, _device: &ProjectionDevice) -> Result<()> {
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<()> {
+            if self.stop_fails.load(Ordering::SeqCst) {
+                return Err(Error::Runtime("worker did not stop".to_owned()));
+            }
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn holds_usb_session(&mut self) -> bool {
+            self.stops.load(Ordering::SeqCst) == 0
+        }
+    }
+
+    fn automatic(config: &mut DaemonConfig) {
+        config.usb.configuration = Some(6);
+        config.usb.configuration_is_private = true;
+        config.usb.allow_configuration_changes = true;
+        config.usb.allow_private_apple_configuration = true;
+        config.usb.allow_private_lockdown_service = true;
+        config.projection.mode = ProjectionMode::ExperimentalPrivateProtocol;
+        config.projection.allow_experimental_private_protocol = true;
+    }
+
+    #[test]
+    fn choosing_wireless_releases_a_held_usb_session_only_once_it_stopped() {
+        let (state_directory, mut config) = test_config();
+        automatic(&mut config);
+        let stop_fails = Arc::new(AtomicBool::new(true));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let runtime = StubbornUsbRuntime {
+            stop_fails: Arc::clone(&stop_fails),
+            stops: Arc::clone(&stops),
+        };
+        let mut daemon = Daemon::new(config, FixedDiscovery(Vec::new()), runtime).expect("daemon");
+        daemon.poll().expect("empty scan");
+        assert!(daemon.projecting_over_usb());
+        assert!(daemon.choose_wireless().is_err());
+        assert!(daemon.projecting_over_usb());
+
+        stop_fails.store(false, Ordering::SeqCst);
+        let status = state_directory.path().join("audio-runtime.json");
+        let _ = std::fs::remove_file(&status);
+        std::fs::create_dir_all(status.join("blocking")).expect("unwritable status");
+        daemon
+            .choose_wireless()
+            .expect("stopped despite the status");
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        assert!(!daemon.projecting_over_usb());
+    }
+
+    #[test]
+    fn a_diagnostic_scan_publishes_nothing() {
+        let (state_directory, config) = test_config();
+        let mut daemon = Daemon::new(
+            config,
+            FixedDiscovery(Vec::new()),
+            UnsupportedProjectionRuntime,
+        )
+        .expect("daemon");
+        let snapshot = daemon.diagnose();
+        assert_eq!(
+            snapshot.health.components()["daemon_heartbeat"].state,
+            HealthState::Disabled
+        );
+        assert!(!state_directory.path().join("audio-runtime.json").exists());
+        assert!(!daemon.heartbeat.path().exists());
     }
 }

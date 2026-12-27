@@ -12,6 +12,7 @@ use std::{
 };
 
 use plist::{Dictionary, Value};
+use prelude_control::MAXIMUM_IAP_MESSAGE;
 use prelude_iap2::CarkitIo;
 use prelude_net::{ControlCipher, ControlKeys, StreamKey};
 use prelude_usb_carkit::CancellationToken;
@@ -24,7 +25,7 @@ const MAXIMUM_MESSAGE_LENGTH: usize = 1024 * 1024;
 const ACCEPT_POLL: Duration = Duration::from_millis(10);
 const READ_POLL: Duration = Duration::from_millis(100);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-const OUTBOUND_POLL: Duration = Duration::from_millis(5);
+const QUEUE_POLL: Duration = Duration::from_millis(5);
 const TUNNEL_BACKLOG: usize = 64;
 const SYNC: &[u8] = b"sync";
 const REPLY: &[u8] = b"rply";
@@ -101,6 +102,12 @@ impl Write for Iap2Tunnel {
         if buffer.is_empty() {
             return Ok(0);
         }
+        if buffer.len() > MAXIMUM_IAP_MESSAGE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "iAP2 packet does not fit an AirPlay event",
+            ));
+        }
         let deadline = self.write_timeout.map(|timeout| Instant::now() + timeout);
         let mut command = EventWorkerCommand::IapSendMessage(buffer.to_vec());
         loop {
@@ -112,7 +119,7 @@ impl Write for Iap2Tunnel {
                         return Err(io::ErrorKind::TimedOut.into());
                     }
                     command = returned;
-                    thread::sleep(OUTBOUND_POLL);
+                    thread::sleep(QUEUE_POLL);
                 }
             }
         }
@@ -251,7 +258,9 @@ fn serve(
             );
             match &iap2 {
                 Some(iap2) => {
-                    if message.command == IAP2_COMMAND && iap2.send(message.payload).is_err() {
+                    if message.command == IAP2_COMMAND
+                        && !deliver(iap2, message.payload, cancellation)
+                    {
                         return Ok(());
                     }
                 }
@@ -273,6 +282,24 @@ fn serve(
         }
     }
     Ok(())
+}
+
+fn deliver(
+    sender: &SyncSender<Vec<u8>>,
+    mut payload: Vec<u8>,
+    cancellation: &CancellationToken,
+) -> bool {
+    while !cancellation.is_cancelled() {
+        match sender.try_send(payload) {
+            Ok(()) => return true,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(returned)) => {
+                payload = returned;
+                thread::sleep(QUEUE_POLL);
+            }
+        }
+    }
+    false
 }
 
 fn accept(
@@ -511,5 +538,57 @@ mod tests {
         assert!(next_message(&mut undersized).is_err());
         let mut oversized = ((MAXIMUM_MESSAGE_LENGTH + 1) as u32).to_be_bytes().to_vec();
         assert!(next_message(&mut oversized).is_err());
+    }
+
+    #[test]
+    fn a_full_tunnel_queue_keeps_order_and_stops_when_cancelled() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let cancellation = CancellationToken::default();
+        let worker_cancellation = cancellation.clone();
+        let worker = thread::spawn(move || {
+            (0..4_u8)
+                .take_while(|&byte| deliver(&sender, vec![byte], &worker_cancellation))
+                .count()
+        });
+        for expected in 0..2 {
+            assert_eq!(
+                receiver
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("message"),
+                [expected]
+            );
+        }
+        thread::sleep(QUEUE_POLL * 4);
+        assert!(!worker.is_finished());
+        cancellation.cancel();
+        assert_eq!(worker.join().expect("worker"), 3);
+        assert_eq!(receiver.try_recv().expect("queued message"), [2]);
+    }
+
+    #[test]
+    fn oversized_tunnel_packets_are_refused_before_queueing() {
+        let (_phone, inbound) = mpsc::sync_channel(1);
+        let (outbound, commands) = mpsc::sync_channel(1);
+        let mut tunnel = Iap2Tunnel::new(inbound, outbound);
+        for expect_queued in [true, false] {
+            for length in [MAXIMUM_IAP_MESSAGE + 1, 4096] {
+                assert_eq!(
+                    tunnel
+                        .write(&vec![0; length])
+                        .expect_err("oversized")
+                        .kind(),
+                    io::ErrorKind::InvalidInput
+                );
+            }
+            if expect_queued {
+                assert!(commands.try_recv().is_err());
+                assert_eq!(
+                    tunnel
+                        .write(&[0; MAXIMUM_IAP_MESSAGE])
+                        .expect("largest packet"),
+                    MAXIMUM_IAP_MESSAGE
+                );
+            }
+        }
     }
 }

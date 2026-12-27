@@ -41,15 +41,17 @@ usb_counts() {
 }
 
 capture() {
-    preludectl doctor --json > "$diagnostics/doctor.json.tmp" \
-        2> "$diagnostics/doctor.stderr.tmp" || true
-    mv -f "$diagnostics/doctor.json.tmp" "$diagnostics/doctor.json"
-    mv -f "$diagnostics/doctor.stderr.tmp" "$diagnostics/doctor.stderr"
-    lsusb > "$diagnostics/lsusb.txt.tmp" 2>&1 || true
-    mv -f "$diagnostics/lsusb.txt.tmp" "$diagnostics/lsusb.txt"
-    lsusb -t > "$diagnostics/lsusb-tree.txt.tmp" 2>&1 || true
-    mv -f "$diagnostics/lsusb-tree.txt.tmp" "$diagnostics/lsusb-tree.txt"
-    : > "$diagnostics/devices.tsv.tmp"
+    snapshot=$1
+    mkdir -p "$snapshot"
+    preludectl doctor --json > "$snapshot/doctor.json.tmp" \
+        2> "$snapshot/doctor.stderr.tmp" || true
+    mv -f "$snapshot/doctor.json.tmp" "$snapshot/doctor.json"
+    mv -f "$snapshot/doctor.stderr.tmp" "$snapshot/doctor.stderr"
+    lsusb > "$snapshot/lsusb.txt.tmp" 2>&1 || true
+    mv -f "$snapshot/lsusb.txt.tmp" "$snapshot/lsusb.txt"
+    lsusb -t > "$snapshot/lsusb-tree.txt.tmp" 2>&1 || true
+    mv -f "$snapshot/lsusb-tree.txt.tmp" "$snapshot/lsusb-tree.txt"
+    : > "$snapshot/devices.tsv.tmp"
     for device in /sys/bus/usb/devices/*; do
         [ -r "$device/idVendor" ] || continue
         [ -r "$device/idProduct" ] || continue
@@ -62,11 +64,11 @@ capture() {
         printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
             "$(basename "$device")" "$(cat "$device/idVendor")" \
             "$(cat "$device/idProduct")" "$class" "$devpath" "$driver" \
-            >> "$diagnostics/devices.tsv.tmp"
+            >> "$snapshot/devices.tsv.tmp"
     done
-    mv -f "$diagnostics/devices.tsv.tmp" "$diagnostics/devices.tsv"
-    dmesg | tail -n 300 > "$diagnostics/dmesg-tail.txt.tmp" 2>&1 || true
-    mv -f "$diagnostics/dmesg-tail.txt.tmp" "$diagnostics/dmesg-tail.txt"
+    mv -f "$snapshot/devices.tsv.tmp" "$snapshot/devices.tsv"
+    dmesg | tail -n 300 > "$snapshot/dmesg-tail.txt.tmp" 2>&1 || true
+    mv -f "$snapshot/dmesg-tail.txt.tmp" "$snapshot/dmesg-tail.txt"
 }
 
 restore_device() {
@@ -131,7 +133,7 @@ while [ "$elapsed" -lt "$observation_seconds" ]; do
 done
 
 usb_counts
-capture
+capture "$diagnostics"
 printf '%s\n' "$outcome" > "$diagnostics/outcome.tmp"
 mv -f "$diagnostics/outcome.tmp" "$diagnostics/outcome"
 
@@ -157,7 +159,7 @@ fi
 sleep "$result_hold_seconds"
 
 restore_device
-capture
+capture "$diagnostics/restored"
 
 if [ "$outcome" = pass ]; then
     write_status \

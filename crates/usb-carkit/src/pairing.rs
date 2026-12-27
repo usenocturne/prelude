@@ -243,13 +243,8 @@ impl PairRecordStore {
         for identifier in identifiers {
             let path = self.directory.join(format!("{identifier}.plist"));
             match fs::metadata(&path) {
-                Ok(metadata) if metadata.len() > MAX_PAIR_RECORD_BYTES => {
-                    return Err(Error::InvalidPairingRecord(format!(
-                        "pairing record is {} bytes; maximum is {MAX_PAIR_RECORD_BYTES}",
-                        metadata.len()
-                    )));
-                }
-                Ok(_) => {
+                Ok(metadata) => {
+                    check_record_size(metadata.len())?;
                     let bytes = fs::read(&path)
                         .map_err(|source| Error::io("reading Lockdown pairing record", source))?;
                     return PairRecord::parse(&bytes);
@@ -377,12 +372,14 @@ impl PairRecordStore {
             .directory
             .join(format!(".{stem}.{}.tmp", Uuid::new_v4()));
         let result = (|| {
-            let mut file = secure_new_file(&temporary)?;
+            let mut serialized = Zeroizing::new(Vec::new());
             Value::Dictionary(record.persisted_dictionary())
-                .to_writer_xml(&mut file)
+                .to_writer_xml(&mut *serialized)
                 .map_err(|error| Error::InvalidPairingRecord(error.to_string()))?;
-            file.flush()
-                .map_err(|source| Error::io("flushing Lockdown pairing record", source))?;
+            check_record_size(serialized.len() as u64)?;
+            let mut file = secure_new_file(&temporary)?;
+            file.write_all(&serialized)
+                .map_err(|source| Error::io("writing Lockdown pairing record", source))?;
             file.sync_all()
                 .map_err(|source| Error::io("syncing Lockdown pairing record", source))?;
             drop(file);
@@ -414,6 +411,15 @@ impl PairRecordStore {
             Err(source) => Err(Error::io("reading Lockdown system configuration", source)),
         }
     }
+}
+
+fn check_record_size(length: u64) -> Result<()> {
+    if length > MAX_PAIR_RECORD_BYTES {
+        return Err(Error::InvalidPairingRecord(format!(
+            "pairing record is {length} bytes; maximum is {MAX_PAIR_RECORD_BYTES}"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn generate_pair_record(
@@ -971,5 +977,27 @@ mod tests {
                 &signature,
             )
             .expect("root signature");
+    }
+
+    #[test]
+    fn oversized_record_cannot_replace_a_usable_one() {
+        let directory = tempfile::tempdir().expect("pairing store");
+        let store = PairRecordStore::new(directory.path());
+        let mut record = dummy_record();
+        store.save("device-id", &record).expect("usable record");
+        record.set_escrow_bag(Some(vec![0x5a; 800 * 1024]));
+        assert!(matches!(
+            store.save("device-id", &record),
+            Err(Error::InvalidPairingRecord(_))
+        ));
+        assert_eq!(
+            store.load("device-id").expect("previous record").host_id(),
+            "host-id-marker"
+        );
+        assert!(
+            fs::read_dir(directory.path())
+                .expect("store entries")
+                .all(|entry| entry.expect("entry").path().extension() != Some("tmp".as_ref()))
+        );
     }
 }

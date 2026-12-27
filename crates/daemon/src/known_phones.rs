@@ -1,10 +1,12 @@
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    fmt::Write,
+    fs, io,
+    os::unix::fs::PermissionsExt,
     path::Path,
+    sync::{Mutex, PoisonError},
 };
 
+use platform_superbird::write_private_file;
 use prelude_wireless::bluez::PhoneKind;
 
 const PHONES_FILE: &str = "phones";
@@ -12,6 +14,8 @@ const LEGACY_LAST_PHONE_FILE: &str = "last-phone";
 const MAXIMUM_PHONES_BYTES: u64 = 4096;
 const MAXIMUM_NAME_CHARS: usize = 48;
 pub const MAXIMUM_KNOWN_PHONES: usize = 4;
+
+static CHANGES: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownPhone {
@@ -42,6 +46,7 @@ pub fn remember(
             "not a Bluetooth address",
         ));
     }
+    let _change = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
     let mut phones = load(state_dir);
     let index = phones.iter().position(|phone| phone.address == address);
     let previous = index.map(|index| phones.remove(index));
@@ -64,6 +69,7 @@ pub fn remember(
 }
 
 pub fn promote(state_dir: &Path, address: &str) -> io::Result<Option<KnownPhone>> {
+    let _change = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
     let mut phones = load(state_dir);
     let Some(index) = phones.iter().position(|phone| phone.address == address) else {
         return Ok(None);
@@ -75,6 +81,7 @@ pub fn promote(state_dir: &Path, address: &str) -> io::Result<Option<KnownPhone>
 }
 
 pub fn forget(state_dir: &Path, address: &str) -> io::Result<()> {
+    let _change = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
     let mut phones = load(state_dir);
     phones.retain(|phone| phone.address != address);
     store(state_dir, &phones)
@@ -82,33 +89,19 @@ pub fn forget(state_dir: &Path, address: &str) -> io::Result<()> {
 
 fn store(state_dir: &Path, phones: &[KnownPhone]) -> io::Result<()> {
     fs::create_dir_all(state_dir)?;
-    let path = state_dir.join(PHONES_FILE);
-    let staged = state_dir.join(format!(".{PHONES_FILE}.tmp.{}", std::process::id()));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&staged)?;
-        for phone in phones {
-            writeln!(
-                file,
-                "{} {} {}",
-                phone.kind.as_str(),
-                phone.address,
-                phone.name
-            )?;
-        }
-        file.sync_all()?;
-        fs::rename(&staged, &path)?;
-        fs::File::open(state_dir)?.sync_all()
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&staged);
-    } else {
-        let _ = fs::remove_file(state_dir.join(LEGACY_LAST_PHONE_FILE));
+    let mut contents = String::new();
+    for phone in phones {
+        let _ = writeln!(
+            contents,
+            "{} {} {}",
+            phone.kind.as_str(),
+            phone.address,
+            phone.name
+        );
     }
-    result
+    write_private_file(&state_dir.join(PHONES_FILE), contents.as_bytes())?;
+    let _ = fs::remove_file(state_dir.join(LEGACY_LAST_PHONE_FILE));
+    Ok(())
 }
 
 fn read_private(path: &Path) -> Option<String> {
@@ -252,5 +245,30 @@ mod tests {
         )
         .expect("corrupt");
         assert!(load(state_dir).is_empty());
+    }
+
+    #[test]
+    fn concurrent_changes_never_lose_each_other() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state_dir = directory.path();
+        const TABLET: &str = "00:11:22:33:44:55";
+        for _ in 0..20 {
+            remember(state_dir, PhoneKind::CarPlay, IPHONE, None).expect("iphone");
+            remember(state_dir, PhoneKind::AndroidAuto, TABLET, None).expect("tablet");
+            forget(state_dir, PIXEL).expect("reset");
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    remember(state_dir, PhoneKind::AndroidAuto, PIXEL, None).expect("remember");
+                });
+                scope.spawn(|| forget(state_dir, IPHONE).expect("forget"));
+                scope.spawn(|| promote(state_dir, TABLET).expect("promote"));
+            });
+            let mut addresses = load(state_dir)
+                .into_iter()
+                .map(|phone| phone.address)
+                .collect::<Vec<_>>();
+            addresses.sort();
+            assert_eq!(addresses, [TABLET, PIXEL]);
+        }
     }
 }

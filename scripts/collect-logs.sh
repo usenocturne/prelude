@@ -108,8 +108,12 @@ boot_journals() {
         cat "$file" 2>&1
     done
 
-    section "/etc/prelude/config-dev.toml (passphrase redacted)"
-    sed 's/^\(passphrase[[:space:]]*=\).*/\1 "<redacted>"/' /etc/prelude/config-dev.toml 2>&1
+    section "/etc/prelude/config-dev.toml (wireless settings omitted)"
+    awk '
+        /^[[:space:]]*\[/ { wireless = ($0 ~ /^[[:space:]]*\[+[[:space:]]*["\047]?wireless["\047]?[[:space:]]*[].]/) }
+        /^[[:space:]]*["\047]?wireless["\047]?[[:space:]]*[.=]/ { next }
+        !wireless
+    ' /etc/prelude/config-dev.toml 2>&1
 
     section "crash dumps (pstore)"
     for dir in /var/lib/systemd/pstore /sys/fs/pstore; do
@@ -126,7 +130,7 @@ boot_journals() {
     run free
     run ls -laR /var/lib/prelude
     run ls -laR /var/lib/bluetooth
-} > /tmp/prelude-logs.txt 2>&1
+} 2>&1 | sed 's/\([Pp]assphrase[^=:]*[=:]\).*/\1 <redacted>/' > /tmp/prelude-logs.txt
 exit 0
 REMOTE
 

@@ -1,10 +1,6 @@
-use std::{
-    borrow::Cow,
-    fs::{self, OpenOptions},
-    io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::Path,
-};
+use std::{borrow::Cow, fs, os::unix::fs::PermissionsExt, path::Path};
+
+use platform_superbird::write_private_file;
 
 const LAST_PLATFORM_FILE: &str = "last-platform";
 const MAXIMUM_STATE_BYTES: u64 = 64;
@@ -145,24 +141,10 @@ pub fn persist_last_display_platform(
     platform: DisplayPlatform,
 ) -> std::io::Result<()> {
     fs::create_dir_all(state_dir)?;
-    let path = state_dir.join(LAST_PLATFORM_FILE);
-    let temporary = state_dir.join(format!(".{LAST_PLATFORM_FILE}.tmp.{}", std::process::id()));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(platform.encoded().as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, &path)?;
-        fs::File::open(state_dir)?.sync_all()?;
-        Ok::<(), std::io::Error>(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    write_private_file(
+        &state_dir.join(LAST_PLATFORM_FILE),
+        platform.encoded().as_bytes(),
+    )
 }
 
 #[cfg(test)]

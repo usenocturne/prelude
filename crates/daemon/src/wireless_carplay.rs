@@ -15,7 +15,7 @@ use std::{
 use platform_superbird::{AmbientLightState, SuperbirdIdentitySource};
 use prelude_control::{ImplementationStatus, ProjectionCapabilities};
 use prelude_iap2::{
-    CarkitIo, WiredCarkitSession, WirelessCarPlayStartRequest,
+    AuthProvider, CarkitIo, SessionError, WiredCarkitSession, WirelessCarPlayStartRequest,
     csm::wifi::{AccessoryWifiConfiguration, WifiSecurityType},
 };
 use prelude_wireless::bluez::{PhoneKind, RfcommConnection};
@@ -26,6 +26,8 @@ use crate::{
     AirPlayConfig, AudioRuntimeSnapshot, DaemonConfig, Error, HealthState, Iap2Config, MediaConfig,
     PlatformConfig, ProjectionDevice, ProjectionRuntime, Result, RuntimeProbe, WirelessLease,
     WirelessService,
+    iap2_runtime::CancellableIo,
+    wireless_phones::UserActions,
     wireless_runtime::{
         AccessPointInfo, SharedAccessPoint, SharedBluetoothAddress, SharedBluetoothControl,
         remember_phone, wait_for_access_point, wireless_state_dir,
@@ -164,6 +166,7 @@ struct WirelessLinks {
     bluetooth_address: SharedBluetoothAddress,
     bluetooth_control: SharedBluetoothControl,
     page_now: Arc<AtomicBool>,
+    actions: UserActions,
 }
 
 pub struct WirelessCarPlayRuntime {
@@ -228,6 +231,7 @@ impl WirelessCarPlayRuntime {
                 bluetooth_address: wireless.shared_bluetooth_address(),
                 bluetooth_control: wireless.shared_bluetooth_control(),
                 page_now: wireless.shared_page_now(),
+                actions: wireless.user_actions(),
             },
             identity_source_failure,
             connection: Connection::Idle,
@@ -497,12 +501,7 @@ impl ProjectionRuntime for WirelessCarPlayRuntime {
 
     fn stop_for_handoff(&mut self) -> Result<()> {
         if let Connection::Worker { handle, cancel, .. } = &self.connection {
-            cancel.store(true, Ordering::Relaxed);
-            let deadline = Instant::now() + WORKER_STOP_WAIT;
-            while !handle.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            if !handle.is_finished() {
+            if !stop_worker(handle, cancel, WORKER_STOP_WAIT) {
                 return Err(Error::Runtime(
                     "wireless CarPlay worker did not stop in time; ownership was retained"
                         .to_owned(),
@@ -528,6 +527,26 @@ impl ProjectionRuntime for WirelessCarPlayRuntime {
         }
         Ok(())
     }
+}
+
+impl Drop for WirelessCarPlayRuntime {
+    fn drop(&mut self) {
+        if let Connection::Worker { handle, cancel, .. } = &self.connection
+            && !cancel.load(Ordering::Relaxed)
+            && !stop_worker(handle, cancel, WORKER_STOP_WAIT)
+        {
+            tracing::warn!("the wireless CarPlay worker outlived its runtime");
+        }
+    }
+}
+
+fn stop_worker<T>(handle: &JoinHandle<T>, cancel: &AtomicBool, wait: Duration) -> bool {
+    cancel.store(true, Ordering::Relaxed);
+    let deadline = Instant::now() + wait;
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    handle.is_finished()
 }
 
 struct Worker {
@@ -687,24 +706,16 @@ impl Worker {
             channel: access_point.channel,
         };
         let peer = connection.peer.clone();
+        let accepted_at = connection.accepted_at;
         let tunnel_parts = (mfi.clone(), identification.clone(), wifi.clone());
-        let mut session =
-            WiredCarkitSession::new_wireless(RfcommIo(connection), mfi, identification, wifi)
-                .map_err(|error| format!("wireless iAP2 session construction failed: {error}"))?;
+        let stream = CancellableIo::new(RfcommIo(connection), Arc::clone(&self.cancel));
+        let mut session = WiredCarkitSession::new_wireless(stream, mfi, identification, wifi)
+            .map_err(|error| format!("wireless iAP2 session construction failed: {error}"))?;
 
-        self.set_stage(Stage::Setup);
-        session
-            .run_setup()
-            .map_err(|error| format!("wireless iAP2 setup failed: {error}"))?;
-        self.set_stage(Stage::Availability);
-        session
-            .wait_for_wireless_carplay()
-            .map_err(|error| format!("the iPhone did not offer wireless CarPlay: {error}"))?;
-
-        self.set_stage(Stage::Start);
         let metadata = airplay.start_metadata();
-        session
-            .start_wireless_carplay(&WirelessCarPlayStartRequest {
+        let started = start_session(
+            &mut session,
+            &WirelessCarPlayStartRequest {
                 ssid: access_point.ssid.clone(),
                 passphrase: access_point.passphrase.clone(),
                 channel: access_point.channel,
@@ -714,8 +725,13 @@ impl Worker {
                 device_identifier: metadata.device_identifier.clone(),
                 public_key: Some(metadata.public_key.clone()),
                 source_version: metadata.source_version.clone(),
-            })
-            .map_err(|error| format!("sending the wireless CarPlay start failed: {error}"))?;
+            },
+            &self.cancel,
+            |stage| self.set_stage(stage),
+        )?;
+        if !started {
+            return Ok(());
+        }
         tracing::info!(
             ssid = access_point.ssid,
             channel = access_point.channel,
@@ -726,8 +742,10 @@ impl Worker {
         if let Err(error) = remember_phone(
             &wireless_state_dir(&self.state_dir),
             &self.links.bluetooth_control,
+            &self.links.actions,
             PhoneKind::CarPlay,
             &peer,
+            accepted_at,
         ) {
             tracing::warn!(peer, %error, "remembering the CarPlay iPhone failed");
         }
@@ -735,6 +753,7 @@ impl Worker {
         let mut bluetooth = Some(session);
         let mut tunnel: Option<TunnelSession> = None;
         while !self.cancel.load(Ordering::Relaxed) {
+            reap_finished(&mut tunnel);
             if tunnel.is_none() {
                 if let Some(opened) = airplay.take_iap2_tunnel() {
                     let (mfi, identification, wifi) = tunnel_parts.clone();
@@ -771,17 +790,68 @@ impl Worker {
             }
             match bluetooth.as_mut() {
                 Some(session) => {
-                    session
-                        .service_link(LINK_SERVICE_INTERVAL)
-                        .map_err(|error| format!("the Bluetooth iAP2 link was lost: {error}"))?;
+                    if let Err(error) = session.service_link(LINK_SERVICE_INTERVAL) {
+                        if self.cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        return Err(format!("the Bluetooth iAP2 link was lost: {error}"));
+                    }
                 }
-                None if tunnel.as_ref().is_some_and(TunnelSession::is_finished) => {
+                None if tunnel.is_none() => {
                     return Err("the Wi-Fi iAP2 tunnel closed".to_owned());
                 }
                 None => std::thread::sleep(LINK_SERVICE_INTERVAL),
             }
         }
         Ok(())
+    }
+}
+
+fn start_session<S, P>(
+    session: &mut WiredCarkitSession<S, P>,
+    request: &WirelessCarPlayStartRequest,
+    cancel: &AtomicBool,
+    mut set_stage: impl FnMut(Stage),
+) -> std::result::Result<bool, String>
+where
+    S: CarkitIo,
+    P: AuthProvider,
+{
+    type Step<'a, S, P> = (
+        Stage,
+        &'static str,
+        &'a dyn Fn(&mut WiredCarkitSession<S, P>) -> std::result::Result<(), SessionError>,
+    );
+    let steps: [Step<'_, S, P>; 3] = [
+        (Stage::Setup, "wireless iAP2 setup failed", &|session| {
+            session.run_setup()
+        }),
+        (
+            Stage::Availability,
+            "the iPhone did not offer wireless CarPlay",
+            &|session| session.wait_for_wireless_carplay().map(|_| ()),
+        ),
+        (
+            Stage::Start,
+            "sending the wireless CarPlay start failed",
+            &|session| session.start_wireless_carplay(request),
+        ),
+    ];
+    for (stage, failure, run) in steps {
+        set_stage(stage);
+        let result = run(session);
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        result.map_err(|error| format!("{failure}: {error}"))?;
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn reap_finished(tunnel: &mut Option<TunnelSession>) {
+    if tunnel.as_ref().is_some_and(TunnelSession::is_finished) {
+        *tunnel = None;
     }
 }
 
@@ -851,20 +921,27 @@ fn run_tunnel(
     mfi: SharedMfi,
     identification: prelude_iap2::csm::identification::IdentificationInformation,
     wifi: AccessoryWifiConfiguration,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     identified: &AtomicBool,
 ) -> std::result::Result<(), String> {
-    let mut session = WiredCarkitSession::new_wireless_tunnel(tunnel, mfi, identification, wifi)
+    let stream = CancellableIo::new(tunnel, Arc::clone(stop));
+    let mut session = WiredCarkitSession::new_wireless_tunnel(stream, mfi, identification, wifi)
         .map_err(|error| format!("constructing the session failed: {error}"))?;
-    session
-        .run_setup()
-        .map_err(|error| format!("setup failed: {error}"))?;
+    if let Err(error) = session.run_setup() {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        return Err(format!("setup failed: {error}"));
+    }
     tracing::info!("wireless iAP2 tunnel identified");
     identified.store(true, Ordering::Release);
     while !stop.load(Ordering::Relaxed) {
-        session
-            .service_link(LINK_SERVICE_INTERVAL)
-            .map_err(|error| format!("the link was lost: {error}"))?;
+        if let Err(error) = session.service_link(LINK_SERVICE_INTERVAL) {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            return Err(format!("the link was lost: {error}"));
+        }
     }
     Ok(())
 }
@@ -889,5 +966,156 @@ mod tests {
             Some([0x00, 0xc0, 0xca, 0xb1, 0x22, 0x3f])
         );
         assert_eq!(parse_mac("00:c0:ca"), None);
+    }
+
+    #[derive(Debug)]
+    struct ClosedIo {
+        cancel_on_read: Option<Arc<AtomicBool>>,
+    }
+
+    impl Read for ClosedIo {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            if let Some(cancel) = &self.cancel_on_read {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            Err(io::ErrorKind::ConnectionReset.into())
+        }
+    }
+
+    impl Write for ClosedIo {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CarkitIo for ClosedIo {
+        fn set_read_timeout(&mut self, _timeout: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct NoProvider;
+
+    impl AuthProvider for NoProvider {
+        type Error = io::Error;
+
+        fn certificate(&mut self) -> io::Result<Vec<u8>> {
+            Ok(vec![0x30; 607])
+        }
+
+        fn certificate_serial(&mut self) -> io::Result<[u8; prelude_mfi::CERTIFICATE_SERIAL_LEN]> {
+            Ok([0x12; prelude_mfi::CERTIFICATE_SERIAL_LEN])
+        }
+
+        fn sign(
+            &mut self,
+            _challenge: &[u8; prelude_mfi::CHALLENGE_LEN],
+        ) -> io::Result<[u8; prelude_mfi::RESPONSE_LEN]> {
+            Ok([0x34; prelude_mfi::RESPONSE_LEN])
+        }
+    }
+
+    fn stages_until_the_link_closes(
+        cancelled: bool,
+    ) -> (std::result::Result<bool, String>, Vec<Stage>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let iap2 = Iap2Config {
+            accessory_name: Some("Prelude".to_owned()),
+            model_identifier: Some("Prelude".to_owned()),
+            manufacturer: Some("Vanta Labs".to_owned()),
+            serial_number: Some("serial".to_owned()),
+            firmware_version: Some("0.1.0".to_owned()),
+            hardware_version: Some("rev-a".to_owned()),
+            ..Iap2Config::default()
+        };
+        let mut session = WiredCarkitSession::new_wireless(
+            ClosedIo {
+                cancel_on_read: cancelled.then(|| Arc::clone(&cancel)),
+            },
+            NoProvider,
+            iap2.wireless_identification([2; 6], "Prelude")
+                .expect("identification"),
+            AccessoryWifiConfiguration {
+                ssid: "Prelude".to_owned(),
+                passphrase: "passphrase".to_owned(),
+                security_type: WifiSecurityType::WpaWpa2,
+                channel: 36,
+            },
+        )
+        .expect("session");
+        let request = WirelessCarPlayStartRequest {
+            ssid: "Prelude".to_owned(),
+            passphrase: "passphrase".to_owned(),
+            channel: 36,
+            security_type: WifiSecurityType::WpaWpa2,
+            ip_addresses: Vec::new(),
+            port: 7000,
+            device_identifier: "02:00:00:00:00:01".to_owned(),
+            public_key: None,
+            source_version: "320.17".to_owned(),
+        };
+        let mut stages = Vec::new();
+        let started = start_session(&mut session, &request, &cancel, |stage| stages.push(stage));
+        (started, stages)
+    }
+
+    #[test]
+    fn a_cancelled_setup_goes_no_further() {
+        let (started, stages) = stages_until_the_link_closes(true);
+        assert_eq!(started, Ok(false));
+        assert_eq!(stages, [Stage::Setup]);
+        let (started, stages) = stages_until_the_link_closes(false);
+        assert!(started.is_err_and(|error| error.contains("setup failed")));
+        assert_eq!(stages, [Stage::Setup]);
+    }
+
+    #[test]
+    fn stopping_a_worker_is_bounded() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let obedient = std::thread::spawn(move || {
+            while !worker_cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        assert!(stop_worker(&obedient, &cancel, Duration::from_secs(5)));
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let stuck = std::thread::spawn(move || blocked.recv().is_err());
+        assert!(!stop_worker(&stuck, &cancel, Duration::from_millis(20)));
+        drop(release);
+        assert!(stuck.join().expect("stuck worker"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_finished_tunnel_makes_room_for_the_next_one() {
+        let tunnel = |worker| {
+            Some(TunnelSession {
+                stop: Arc::new(AtomicBool::new(false)),
+                identified: Arc::new(AtomicBool::new(true)),
+                worker: Some(worker),
+            })
+        };
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let mut running = tunnel(std::thread::spawn(move || {
+            let _ = blocked.recv();
+        }));
+        reap_finished(&mut running);
+        assert!(running.is_some());
+        drop(release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running.is_some() && Instant::now() < deadline {
+            reap_finished(&mut running);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(running.is_none());
     }
 }

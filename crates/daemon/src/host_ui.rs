@@ -23,6 +23,7 @@ use crate::{
     CarPlayDock, KnownPhone, PRESET_COUNT, PresetAction, PresetBindings, RuntimeSettings,
     WirelessPhoneDirectory,
     fonts::{self, FontSet},
+    wireless_runtime::FOCUS_WINDOW,
 };
 
 mod equalizer_ui;
@@ -101,7 +102,7 @@ pub struct SettingsCommitted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostUiEvent {
     SettingsCommitted(SettingsCommitted),
-    ConnectPhone(String),
+    ConnectPhone { address: String, attempt: u64 },
     DisconnectPhone(String),
     ForgetPhone(String),
 }
@@ -109,6 +110,7 @@ pub enum HostUiEvent {
 #[derive(Debug)]
 pub struct HostUi {
     events: Receiver<HostUiEvent>,
+    failed_connects: Sender<u64>,
     stop: Arc<AtomicBool>,
     wake: Arc<Notify>,
     worker: Option<JoinHandle<()>>,
@@ -125,6 +127,7 @@ impl HostUi {
         phones: Option<WirelessPhoneDirectory>,
     ) -> Result<Self, String> {
         let (events_tx, events) = mpsc::channel();
+        let (failed_connects, failed_connects_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(Notify::new());
         let worker_stop = Arc::clone(&stop);
@@ -141,6 +144,7 @@ impl HostUi {
                     ambient_light,
                     phones,
                     events_tx,
+                    failed_connects_rx,
                     worker_wake,
                 );
                 run_host_ui(ui, &worker_stop);
@@ -148,6 +152,7 @@ impl HostUi {
             .map_err(|error| format!("starting the host settings UI failed: {error}"))?;
         Ok(Self {
             events,
+            failed_connects,
             stop,
             wake,
             worker: Some(worker),
@@ -156,6 +161,10 @@ impl HostUi {
 
     pub fn take_events(&self) -> Vec<HostUiEvent> {
         self.events.try_iter().collect()
+    }
+
+    pub fn connect_failed(&self, attempt: u64) {
+        let _ = self.failed_connects.send(attempt);
     }
 
     pub fn wake(&self) -> Arc<Notify> {
@@ -170,6 +179,13 @@ impl Drop for HostUi {
             let _ = worker.join();
         }
     }
+}
+
+#[derive(Debug)]
+struct PendingConnect {
+    address: String,
+    attempt: u64,
+    requested_at: Instant,
 }
 
 trait OverlaySurface {
@@ -212,7 +228,7 @@ fn run_host_ui(mut ui: SettingsUi<impl OverlaySurface>, stop: &AtomicBool) {
         let Some(backend) = input.as_mut() else {
             continue;
         };
-        match backend.poll() {
+        match backend.poll_host_ui() {
             Ok(batch) => {
                 for event in batch.events {
                     ui.handle(event);
@@ -467,6 +483,7 @@ struct SettingsUi<D> {
     staged_dpi: u32,
     staged_dpi_customized: bool,
     staged_phone_audio: bool,
+    phone_audio_chosen: bool,
     staged_dock: CarPlayDock,
     presets: PresetBindings,
     staged_presets: [PresetAction; PRESET_COUNT],
@@ -489,7 +506,9 @@ struct SettingsUi<D> {
     active_phone: Option<String>,
     opened_phone: Option<String>,
     confirming_forget: bool,
-    pending_connect: Option<String>,
+    pending_connect: Option<PendingConnect>,
+    next_attempt: u64,
+    failed_connects: Receiver<u64>,
     phones_refreshed: Instant,
     events: Sender<HostUiEvent>,
     wake: Arc<Notify>,
@@ -507,6 +526,7 @@ impl<D: OverlaySurface> SettingsUi<D> {
         ambient_light: Option<AmbientLightControl>,
         directory: Option<WirelessPhoneDirectory>,
         events: Sender<HostUiEvent>,
+        failed_connects: Receiver<u64>,
         wake: Arc<Notify>,
     ) -> Self {
         if let Some(control) = ambient_light.as_ref() {
@@ -523,6 +543,7 @@ impl<D: OverlaySurface> SettingsUi<D> {
             staged_dpi: settings.reported_dpi,
             staged_dpi_customized: settings.dpi_customized,
             staged_phone_audio: settings.phone_audio,
+            phone_audio_chosen: false,
             staged_dock: settings.carplay_dock,
             presets,
             staged_presets: settings.presets,
@@ -546,6 +567,8 @@ impl<D: OverlaySurface> SettingsUi<D> {
             opened_phone: None,
             confirming_forget: false,
             pending_connect: None,
+            next_attempt: 0,
+            failed_connects,
             phones_refreshed: Instant::now(),
             events,
             wake,
@@ -554,6 +577,13 @@ impl<D: OverlaySurface> SettingsUi<D> {
     }
 
     fn handle(&mut self, event: PlatformInputEvent) {
+        if matches!(
+            event.kind,
+            PlatformInputEventKind::KnobButton { .. } | PlatformInputEventKind::Rotary { .. }
+        ) {
+            self.touch = None;
+            self.equalizer_ui.release_touch();
+        }
         match event.kind {
             PlatformInputEventKind::SettingsButton => {
                 if self.menu_open {
@@ -595,6 +625,7 @@ impl<D: OverlaySurface> SettingsUi<D> {
                 self.equalizer_ui.cancel_interaction();
                 self.save_equalizer();
                 self.touch = None;
+                self.confirming_forget = false;
                 self.editing = false;
                 self.redraw();
             }
@@ -603,14 +634,34 @@ impl<D: OverlaySurface> SettingsUi<D> {
     }
 
     fn tick(&mut self) {
+        let was_pending = self.pending_connect.is_some();
+        for attempt in self.failed_connects.try_iter() {
+            if self
+                .pending_connect
+                .as_ref()
+                .is_some_and(|pending| pending.attempt == attempt)
+            {
+                self.pending_connect = None;
+            }
+        }
+        if self
+            .pending_connect
+            .as_ref()
+            .is_some_and(|pending| pending.requested_at.elapsed() >= FOCUS_WINDOW)
+        {
+            self.pending_connect = None;
+        }
+        let mut changed = was_pending && self.pending_connect.is_none();
         if self.menu_open && self.phones_refreshed.elapsed() >= PHONES_REFRESH_INTERVAL {
             let phones = self.phones.clone();
             let active = self.active_phone.clone();
             self.refresh_phones();
-            if self.page == Page::Equalizer || phones != self.phones || active != self.active_phone
-            {
-                self.redraw();
-            }
+            changed |= self.page == Page::Equalizer
+                || phones != self.phones
+                || active != self.active_phone;
+        }
+        if changed {
+            self.redraw();
         }
     }
 
@@ -619,9 +670,22 @@ impl<D: OverlaySurface> SettingsUi<D> {
         let Some(directory) = self.directory.as_ref() else {
             return;
         };
-        self.phones = directory.phones();
-        self.active_phone = directory.active();
-        if self.pending_connect.is_some() && self.pending_connect == self.active_phone {
+        let (phones, active) = (directory.phones(), directory.active());
+        self.update_phones(phones, active);
+    }
+
+    fn update_phones(&mut self, phones: Vec<KnownPhone>, active: Option<String>) {
+        let touched = self.touched_phone();
+        let connected = active.is_some() && active != self.active_phone;
+        self.phones = phones;
+        self.active_phone = active;
+        if connected
+            || self.pending_connect.as_ref().is_some_and(|pending| {
+                self.phones
+                    .iter()
+                    .all(|phone| phone.address != pending.address)
+            })
+        {
             self.pending_connect = None;
         }
         self.phone_focus = self.phone_focus.min(self.phones.len().saturating_sub(1));
@@ -630,7 +694,20 @@ impl<D: OverlaySurface> SettingsUi<D> {
             Page::Phones => self.focus = self.focus.min(self.phones.len().saturating_sub(1)),
             _ => {}
         }
+        if self.touched_phone() != touched {
+            self.touch = None;
+        }
         self.scroll = self.scroll.min(self.layout().maximum_scroll());
+    }
+
+    fn touched_phone(&self) -> Option<(String, bool)> {
+        let row = self.touch?.row?;
+        let phone = match self.layout().rows.get(row)?.item {
+            Item::Phone(index) => self.phones.get(index)?,
+            Item::Connect | Item::Forget => self.opened()?,
+            _ => return None,
+        };
+        Some((phone.address.clone(), self.is_active(phone)))
     }
 
     fn opened(&self) -> Option<&KnownPhone> {
@@ -646,6 +723,7 @@ impl<D: OverlaySurface> SettingsUi<D> {
         self.staged_dpi != self.settings.reported_dpi
             || self.staged_dpi_customized != self.settings.dpi_customized
             || self.staged_phone_audio != self.settings.phone_audio
+            || (self.phone_audio_chosen && self.settings.carplay_phone_audio.is_some())
             || self.staged_dock != self.settings.carplay_dock
             || self.staged_presets != self.settings.presets
             || self.staged_presets_enabled != self.settings.presets_enabled
@@ -745,6 +823,7 @@ impl<D: OverlaySurface> SettingsUi<D> {
         self.staged_dpi = self.settings.reported_dpi;
         self.staged_dpi_customized = self.settings.dpi_customized;
         self.staged_phone_audio = self.settings.phone_audio;
+        self.phone_audio_chosen = false;
         self.staged_dock = self.settings.carplay_dock;
         self.staged_presets = self.settings.presets;
         self.staged_presets_enabled = self.settings.presets_enabled;
@@ -767,7 +846,9 @@ impl<D: OverlaySurface> SettingsUi<D> {
         next.equalizer = self.equalizer_ui.settings;
         next.reported_dpi = self.staged_dpi;
         next.dpi_customized = self.staged_dpi_customized;
-        next.phone_audio = self.staged_phone_audio;
+        if self.phone_audio_chosen {
+            next.share_phone_audio(self.staged_phone_audio);
+        }
         next.carplay_dock = self.staged_dock;
         next.presets = self.staged_presets;
         next.presets_enabled = self.staged_presets_enabled;
@@ -784,6 +865,7 @@ impl<D: OverlaySurface> SettingsUi<D> {
         let restart_required = next.reported_dpi != self.settings.reported_dpi
             || next.dpi_customized != self.settings.dpi_customized
             || next.phone_audio != self.settings.phone_audio
+            || next.carplay_phone_audio != self.settings.carplay_phone_audio
             || next.carplay_dock != self.settings.carplay_dock;
         let radio_changed = next.wifi_radio() != self.settings.wifi_radio();
         self.presets.set(next.presets);
@@ -921,7 +1003,13 @@ impl<D: OverlaySurface> SettingsUi<D> {
         let Some(touch) = self.touch.take() else {
             return;
         };
-        if touch.scrolling || touch.sliding {
+        if touch.sliding {
+            if let Some(item) = self.focused_item() {
+                self.slide(item, x);
+            }
+            return;
+        }
+        if touch.scrolling {
             self.redraw();
             return;
         }
@@ -1050,6 +1138,7 @@ impl<D: OverlaySurface> SettingsUi<D> {
             self.equalizer_ui.focus_toggle();
         }
         self.page = page;
+        self.touch = None;
         self.focus = 0;
         self.scroll = 0;
         self.editing = false;
@@ -1059,6 +1148,7 @@ impl<D: OverlaySurface> SettingsUi<D> {
 
     fn show_phones(&mut self, focus: usize) {
         self.page = Page::Phones;
+        self.touch = None;
         self.opened_phone = None;
         self.confirming_forget = false;
         self.editing = false;
@@ -1159,8 +1249,17 @@ impl<D: OverlaySurface> SettingsUi<D> {
                 peer = phone.address,
                 "connecting to a phone chosen in settings"
             );
-            self.pending_connect = Some(phone.address.clone());
-            self.send(HostUiEvent::ConnectPhone(phone.address));
+            self.next_attempt += 1;
+            let attempt = self.next_attempt;
+            self.pending_connect = Some(PendingConnect {
+                address: phone.address.clone(),
+                attempt,
+                requested_at: Instant::now(),
+            });
+            self.send(HostUiEvent::ConnectPhone {
+                address: phone.address,
+                attempt,
+            });
         }
         self.redraw();
     }
@@ -1175,7 +1274,7 @@ impl<D: OverlaySurface> SettingsUi<D> {
             return;
         }
         info!(peer = phone.address, "forgetting a phone from settings");
-        if self.pending_connect.as_deref() == Some(phone.address.as_str()) {
+        if self.is_pending(&phone) {
             self.pending_connect = None;
         }
         self.phones.retain(|known| known.address != phone.address);
@@ -1212,6 +1311,7 @@ impl<D: OverlaySurface> SettingsUi<D> {
 
     fn toggle_phone_audio(&mut self) {
         self.staged_phone_audio = !self.staged_phone_audio;
+        self.phone_audio_chosen = true;
         self.error_message = None;
         self.redraw();
     }
@@ -1247,7 +1347,9 @@ impl<D: OverlaySurface> SettingsUi<D> {
     }
 
     fn is_pending(&self, phone: &KnownPhone) -> bool {
-        self.pending_connect.as_deref() == Some(phone.address.as_str())
+        self.pending_connect
+            .as_ref()
+            .is_some_and(|pending| pending.address == phone.address)
     }
 
     fn phone_status(&self, phone: &KnownPhone) -> Option<&'static str> {
@@ -2252,6 +2354,7 @@ mod tests {
     struct Harness {
         ui: SettingsUi<NullSurface>,
         events: Receiver<HostUiEvent>,
+        failed_connects: Sender<u64>,
         _state: tempfile::TempDir,
     }
 
@@ -2259,6 +2362,7 @@ mod tests {
         fn new() -> Self {
             let state = tempfile::TempDir::new().expect("state directory");
             let (sender, events) = mpsc::channel();
+            let (failed_connects, failed_connects_rx) = mpsc::channel();
             let settings = RuntimeSettings {
                 wifi_channel: Some(36),
                 wifi_channel_width_mhz: Some(20),
@@ -2273,12 +2377,14 @@ mod tests {
                 None,
                 None,
                 sender,
+                failed_connects_rx,
                 Arc::new(Notify::new()),
             );
             ui.open();
             Self {
                 ui,
                 events,
+                failed_connects,
                 _state: state,
             }
         }
@@ -2951,7 +3057,11 @@ mod tests {
         harness.focus(Item::Phones);
         harness.press(KnobInputButton::Select);
         capture(&harness, "phones");
-        harness.ui.pending_connect = Some("bb".to_owned());
+        harness.ui.pending_connect = Some(PendingConnect {
+            address: "bb".to_owned(),
+            attempt: 0,
+            requested_at: Instant::now(),
+        });
         harness.turn(1);
         capture(&harness, "phones-connecting");
         harness.press(KnobInputButton::Select);
@@ -2981,5 +3091,174 @@ mod tests {
         harness.ui.error_message = Some("Unable to save settings");
         harness.ui.go_back();
         capture(&harness, "settings-error");
+    }
+
+    fn phone(address: &str) -> KnownPhone {
+        KnownPhone {
+            kind: PhoneKind::CarPlay,
+            address: address.to_owned(),
+            name: address.to_owned(),
+        }
+    }
+
+    fn connecting(harness: &mut Harness) -> u64 {
+        harness.ui.open_phone(1);
+        harness.ui.connect_opened_phone();
+        assert!(harness.ui.pending_connect.is_some());
+        match harness.events.try_iter().last() {
+            Some(HostUiEvent::ConnectPhone { address, attempt }) if address == "bb" => attempt,
+            event => panic!("expected a connect request, got {event:?}"),
+        }
+    }
+
+    #[test]
+    fn only_the_current_connect_attempt_can_end_its_indicator() {
+        let mut harness = Harness::new().with_phones();
+        let first = connecting(&mut harness);
+        let second = connecting(&mut harness);
+        harness.failed_connects.send(first).expect("late failure");
+        harness.ui.tick();
+        assert!(harness.ui.pending_connect.is_some());
+        harness.failed_connects.send(second).expect("failure");
+        harness.ui.tick();
+        assert!(harness.ui.pending_connect.is_none());
+    }
+
+    #[test]
+    fn a_pending_connect_expires_and_ends_with_its_phone_or_a_new_connection() {
+        let mut harness = Harness::new().with_phones();
+        let phones = harness.ui.phones.clone();
+        connecting(&mut harness);
+        harness
+            .ui
+            .update_phones(phones.clone(), Some("aa".to_owned()));
+        assert!(harness.ui.pending_connect.is_some());
+        harness.ui.update_phones(phones.clone(), None);
+        assert!(harness.ui.pending_connect.is_some());
+        harness
+            .ui
+            .update_phones(phones.clone(), Some("aa".to_owned()));
+        assert!(harness.ui.pending_connect.is_none());
+
+        connecting(&mut harness);
+        harness
+            .ui
+            .update_phones(vec![phone("aa")], Some("aa".to_owned()));
+        assert!(harness.ui.pending_connect.is_none());
+
+        harness.ui.update_phones(phones, Some("aa".to_owned()));
+        connecting(&mut harness);
+        if let Some(pending) = harness.ui.pending_connect.as_mut() {
+            pending.requested_at = Instant::now()
+                .checked_sub(FOCUS_WINDOW)
+                .expect("monotonic clock");
+        }
+        harness.ui.tick();
+        assert!(harness.ui.pending_connect.is_none());
+    }
+
+    #[test]
+    fn a_held_touch_cannot_follow_a_page_or_phone_change() {
+        let mut harness = Harness::new().with_phones();
+        let y = harness.screen_y(Item::Phones);
+        harness.touch(TouchInputPhase::Down, 400, y);
+        harness.press(KnobInputButton::Select);
+        assert_eq!(harness.ui.page, Page::Phones);
+        harness.touch(TouchInputPhase::Up, 400, y);
+        assert_eq!(harness.ui.page, Page::Phones);
+
+        let y = harness.screen_y(Item::Phone(0));
+        harness.touch(TouchInputPhase::Down, 400, y);
+        let reordered = harness.ui.phones.iter().rev().cloned().collect();
+        harness.ui.update_phones(reordered, Some("aa".to_owned()));
+        harness.touch(TouchInputPhase::Up, 400, y);
+        assert_eq!(harness.ui.page, Page::Phones);
+
+        harness.touch(TouchInputPhase::Down, 400, y);
+        let mut extended = harness.ui.phones.clone();
+        extended.push(phone("cc"));
+        harness.ui.update_phones(extended, Some("aa".to_owned()));
+        harness.touch(TouchInputPhase::Up, 400, y);
+        assert_eq!(harness.ui.page, Page::Phone);
+        assert_eq!(harness.ui.opened_phone.as_deref(), Some("bb"));
+
+        let y = harness.screen_y(Item::Connect);
+        harness.touch(TouchInputPhase::Down, 400, y);
+        let phones = harness.ui.phones.clone();
+        harness.ui.update_phones(phones, Some("bb".to_owned()));
+        harness.touch(TouchInputPhase::Up, 400, y);
+        assert!(harness.events.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn an_input_reset_disarms_forget() {
+        let mut harness = Harness::new().with_phones();
+        harness.ui.open_phone(0);
+        harness.tap(400, harness.screen_y(Item::Forget));
+        assert!(harness.ui.confirming_forget);
+        harness.touch(TouchInputPhase::Down, 400, harness.screen_y(Item::Forget));
+        harness.send(PlatformInputEventKind::Reset {
+            role: platform_superbird::DeviceRole::Touch,
+            reason: platform_superbird::ResetReason::SynDropped,
+        });
+        assert!(!harness.ui.confirming_forget);
+        harness.tap(400, harness.screen_y(Item::Forget));
+        assert!(harness.events.try_iter().next().is_none());
+        assert_eq!(harness.ui.phones.len(), 2);
+    }
+
+    #[test]
+    fn a_slider_uses_the_position_where_the_finger_lifted() {
+        let mut harness = Harness::new();
+        harness.ui.enter(Page::Density);
+        let y = harness.screen_y(Item::DensitySlider);
+        harness.touch(TouchInputPhase::Down, dpi_x(harness.ui.staged_dpi), y);
+        harness.touch(TouchInputPhase::Move, SLIDER_X + SLIDER_WIDTH / 2, y);
+        harness.touch(TouchInputPhase::Up, SLIDER_X + SLIDER_WIDTH, 10);
+        assert_eq!(harness.ui.staged_dpi, MAX_DPI);
+    }
+
+    #[test]
+    fn mixed_audio_defaults_change_only_when_the_toggle_is_used() {
+        let mut harness = Harness::new();
+        harness.ui.settings.carplay_phone_audio = Some(true);
+        harness.ui.toggle_auto_night_mode();
+        harness.ui.close();
+        assert_eq!(harness.ui.settings.carplay_phone_audio, Some(true));
+        assert!(harness.events.try_iter().next().is_none());
+
+        harness.ui.open();
+        harness.ui.toggle_phone_audio();
+        harness.ui.toggle_phone_audio();
+        assert!(harness.ui.has_staged_changes());
+        harness.ui.close();
+        assert_eq!(harness.ui.settings.carplay_phone_audio, None);
+        assert!(!harness.ui.settings.phone_audio);
+        assert!(matches!(
+            harness.events.try_iter().collect::<Vec<_>>().as_slice(),
+            [HostUiEvent::SettingsCommitted(SettingsCommitted {
+                restart_required: true,
+                ..
+            })]
+        ));
+    }
+
+    #[test]
+    fn turning_the_knob_cancels_a_held_equalizer_control() {
+        let mut harness = Harness::new();
+        harness.ui.enter(Page::Equalizer);
+        let band_x = 700;
+        harness.touch(TouchInputPhase::Down, band_x, 200);
+        harness.touch(TouchInputPhase::Move, band_x, 180);
+        let edited = harness.ui.equalizer_ui.settings;
+        harness.turn(1);
+        harness.touch(TouchInputPhase::Move, band_x, 300);
+        harness.touch(TouchInputPhase::Up, band_x, 300);
+        assert_eq!(harness.ui.equalizer_ui.settings, edited);
+
+        harness.touch(TouchInputPhase::Down, 504, TITLE_Y);
+        harness.turn(-1);
+        harness.touch(TouchInputPhase::Up, 504, TITLE_Y);
+        assert_eq!(harness.ui.equalizer_ui.settings, edited);
     }
 }

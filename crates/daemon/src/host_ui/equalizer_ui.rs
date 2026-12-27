@@ -73,6 +73,12 @@ impl EqualizerUi {
         }
     }
 
+    pub(super) fn release_touch(&mut self) {
+        self.touched = None;
+        self.drag_offset = None;
+        self.title_touched = false;
+    }
+
     pub(super) fn button(&mut self, button: KnobInputButton) -> bool {
         match button {
             KnobInputButton::Back if self.editing => self.editing = false,

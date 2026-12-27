@@ -133,6 +133,10 @@ impl HandsFree {
         if !self.wideband {
             return Vec::new();
         }
+        let wideband_offer = self.available_codecs();
+        let wideband_reply = codec_confirmation(CallCodec::Msbc);
+        self.queued
+            .retain(|queued| *queued != wideband_offer && *queued != wideband_reply);
         self.wideband = false;
         if self.codecs_offered {
             if self.call_active && self.is_established() {
@@ -227,7 +231,7 @@ impl HandsFree {
             .filter(|codec| self.supports(*codec));
         match codec {
             Some(codec) => {
-                self.queued.push_front(format!("AT+BCS={}", codec.id()));
+                self.queued.push_front(codec_confirmation(codec));
                 events.push(HandsFreeEvent::CodecSelected(codec));
             }
             None => self.queued.push_front(self.available_codecs()),
@@ -320,6 +324,10 @@ impl HandsFree {
             outgoing.push(command(&next));
         }
     }
+}
+
+fn codec_confirmation(codec: CallCodec) -> String {
+    format!("AT+BCS={}", codec.id())
 }
 
 fn command(text: &str) -> String {
@@ -565,6 +573,44 @@ mod tests {
         );
         let (out, _) = feed(&mut idle, "\r\nOK\r\n");
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn narrowband_fallback_drops_a_delayed_wideband_confirmation() {
+        for active in [true, false] {
+            let mut hf = HandsFree::new(true);
+            hf.start();
+            feed(&mut hf, "\r\n+BRSF: 3943\r\n\r\nOK\r\n");
+            feed(
+                &mut hf,
+                "\r\n+CIND: (\"service\",(0,1)),(\"call\",(0,1))\r\n",
+            );
+            for reply in ["\r\nOK\r\n"; 4] {
+                feed(&mut hf, reply);
+            }
+            if active {
+                feed(&mut hf, "\r\n+CIEV: 2,1\r\n");
+            }
+            let (out, events) = feed(&mut hf, "\r\n+BCS: 3\r\n\r\n+BCS: 2\r\n");
+            assert!(out.is_empty());
+            assert_eq!(events, vec![HandsFreeEvent::CodecSelected(CallCodec::Msbc)]);
+            assert!(hf.fall_back_to_narrowband().is_empty());
+
+            let mut sent = Vec::new();
+            loop {
+                let (out, _) = feed(&mut hf, "\r\nOK\r\n");
+                if out.is_empty() {
+                    break;
+                }
+                sent.extend(out);
+            }
+            let mut expected = vec!["AT+BAC=1\r"];
+            expected.extend(active.then_some("AT+BCC\r"));
+            assert_eq!(sent[..expected.len()], expected);
+            assert!(sent.contains(&"AT+CLIP=1\r".to_owned()));
+            assert!(!sent.iter().any(|line| line.contains("AT+BCS")));
+            assert!(!sent.contains(&"AT+BAC=1,2\r".to_owned()));
+        }
     }
 
     #[test]

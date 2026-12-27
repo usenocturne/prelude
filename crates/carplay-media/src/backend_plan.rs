@@ -324,6 +324,27 @@ impl AudioStreamPlan {
         })
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "linux-backend")))]
+    pub(crate) fn check_live_replacement(&self, replacement: &Self) -> Result<()> {
+        let topology = |plan: &Self| {
+            plan.elements
+                .iter()
+                .map(|element| element.factory)
+                .collect::<Vec<_>>()
+        };
+        if topology(self) != topology(replacement) {
+            return Err(Error::InvalidAudio(
+                "audio stream codec topology cannot change in a live mixer".to_owned(),
+            ));
+        }
+        if self.jitter_latency_ms != replacement.jitter_latency_ms {
+            return Err(Error::InvalidAudio(
+                "audio stream jitter latency cannot change in a live mixer".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn adapt_frame(&self, frame: &EncryptedAudioFrame) -> Result<Vec<u8>> {
         if frame.stream_id != self.stream_id
             || frame.format_id != self.format_id
@@ -1148,5 +1169,50 @@ mod tests {
     fn zero_duration_gain_ramp_is_immediate() {
         let ramp = AudioGainRamp::new(UNITY_GAIN_Q15, 0, Duration::ZERO).expect("instant ramp");
         assert_eq!(ramp.gain_at(Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn a_changed_jitter_requirement_needs_a_new_mixer() {
+        let latency = AudioLatencyConfig::default();
+        let plan = |format: AudioFormatId, negotiated| {
+            AudioStreamPlan::with_latency(
+                AudioStreamConfig::with_negotiated_latency(AudioStreamId::High, format, negotiated),
+                latency,
+            )
+            .expect("plan")
+        };
+        let formats = (0..64)
+            .map(|bit| AudioFormatId::new(1 << bit))
+            .filter_map(|format| format.codec().ok().map(|codec| (format, codec)))
+            .collect::<Vec<_>>();
+        let format = |wanted: fn(&EncodedAudioCodec) -> bool| {
+            formats
+                .iter()
+                .find(|(_, codec)| wanted(codec))
+                .expect("format")
+                .0
+        };
+        let aac = format(|codec| matches!(codec, EncodedAudioCodec::AacLc { .. }));
+        let pcm = format(|codec| matches!(codec, EncodedAudioCodec::PcmS16Be { .. }));
+        assert!(
+            plan(aac, Some(1000))
+                .check_live_replacement(&plan(aac, Some(730)))
+                .is_err()
+        );
+        assert!(
+            plan(aac, Some(730))
+                .check_live_replacement(&plan(aac, Some(730)))
+                .is_ok()
+        );
+        assert!(
+            plan(pcm, Some(0))
+                .check_live_replacement(&plan(pcm, Some(100)))
+                .is_ok()
+        );
+        assert!(
+            plan(aac, Some(730))
+                .check_live_replacement(&plan(pcm, None))
+                .is_err()
+        );
     }
 }

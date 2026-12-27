@@ -33,12 +33,7 @@ pub(crate) fn show_pairing_codes(
     let mut shown: Option<Shown> = None;
     while !stop.load(Ordering::Relaxed) {
         if let Some((peer, passkey)) = passkeys.take_unshown() {
-            if display.projection_active() {
-                tracing::debug!(
-                    peer,
-                    "a session owns the screen; not showing the pairing code"
-                );
-            } else if show(display, DisplayStatus::ConfirmPairing(passkey)) {
+            if show(display, DisplayStatus::ConfirmPairing(passkey)) {
                 tracing::info!(peer, "showing the Bluetooth pairing code");
                 shown = Some(Shown {
                     peer,
@@ -62,7 +57,9 @@ fn advance(
         return None;
     }
     if !shown.paired && is_paired(control, &shown.peer) {
-        show(display, DisplayStatus::Connecting(None));
+        if !show(display, DisplayStatus::Connecting(None)) && display.projection_active() {
+            return None;
+        }
         return Some(Shown {
             deadline: Instant::now() + PAIRED_HANDOFF,
             paired: true,
@@ -74,8 +71,7 @@ fn advance(
     }
     let platform = load_last_display_platform(state_dir).unwrap_or(DisplayPlatform::CarPlay);
     if let Ok(overlay) = crate::status_screen::render(platform, DisplayStatus::WaitingForPhone)
-        && !display.projection_active()
-        && let Err(error) = display.set_waiting_overlay(overlay)
+        && let Err(error) = display.set_waiting_overlay_if_idle(overlay)
     {
         tracing::warn!(%error, "restoring the waiting screen after pairing failed");
     }
@@ -95,11 +91,18 @@ fn show(display: &LinuxDisplayHandle, status: DisplayStatus) -> bool {
     let shown =
         crate::status_screen::render(DisplayPlatform::CarPlay, status).and_then(|overlay| {
             display
-                .set_waiting_overlay(overlay)
+                .set_waiting_overlay_if_idle(overlay)
                 .map_err(|error| error.to_string())
         });
-    if let Err(error) = &shown {
-        tracing::warn!(%error, "showing the Bluetooth pairing screen failed");
+    match shown {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::debug!("a session owns the screen; not showing the pairing screen");
+            false
+        }
+        Err(error) => {
+            tracing::warn!(%error, "showing the Bluetooth pairing screen failed");
+            false
+        }
     }
-    shown.is_ok()
 }

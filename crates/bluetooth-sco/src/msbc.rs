@@ -274,7 +274,14 @@ impl Receiver {
         let mut offset = 0;
         while self.pending.len() - offset >= PACKET_BYTES {
             let packet = &self.pending[offset..offset + PACKET_BYTES];
-            let Some(sequence) = packet_sequence(packet) else {
+            let aligned =
+                self.sequence.is_some() && self.skipped == 0 && self.concealed_in_gap == 0;
+            let sequence = packet_sequence(packet).filter(|_| {
+                aligned
+                    || checksum(&packet[H2_HEADER_BYTES..PACKET_BYTES])
+                        == packet[H2_HEADER_BYTES + 3]
+            });
+            let Some(sequence) = sequence else {
                 let step = self.pending[offset + 1..]
                     .windows(3)
                     .position(|window| packet_sequence(window).is_some())
@@ -283,8 +290,8 @@ impl Receiver {
                 self.skip(step, pcm);
                 continue;
             };
-            let frame = &packet[H2_HEADER_BYTES..H2_HEADER_BYTES + FRAME_BYTES];
-            let decoded = self.decoder.decode(frame);
+            let mut frame = [0; FRAME_BYTES];
+            frame.copy_from_slice(&packet[H2_HEADER_BYTES..H2_HEADER_BYTES + FRAME_BYTES]);
             let lost_in_gap = self.concealed_in_gap + usize::from(self.skipped >= PACKET_BYTES / 2);
             let lost_in_sequence = self.sequence.map_or(0, |previous| {
                 (sequence + 2 * H2_SEQUENCE.len() - previous - 1) % H2_SEQUENCE.len()
@@ -292,7 +299,7 @@ impl Receiver {
             for _ in self.concealed_in_gap..lost_in_gap.max(lost_in_sequence) {
                 self.conceal(pcm);
             }
-            match decoded {
+            match self.decoder.decode(&frame) {
                 Ok(frame) => {
                     pcm.extend_from_slice(&frame);
                     self.decoded += 1;
@@ -719,5 +726,51 @@ mod tests {
         assert_eq!(receiver.frames_concealed(), 9);
         assert_eq!(pcm.len(), 9 * FRAME_SAMPLES);
         assert!(pcm.iter().all(|&sample| sample == 0));
+    }
+
+    #[test]
+    fn a_gap_is_concealed_before_the_packet_after_it_is_decoded() {
+        let packets = encode_all(&speech_like(4));
+        let packet = |index: usize| &packets[index * PACKET_BYTES..(index + 1) * PACKET_BYTES];
+        let frame = |index| &packet(index)[H2_HEADER_BYTES..H2_HEADER_BYTES + FRAME_BYTES];
+
+        let mut received = Vec::new();
+        Receiver::default().push(&[packet(0), packet(2), packet(3)].concat(), &mut received);
+
+        let mut decoder = Decoder::default();
+        let mut expected = decoder.decode(frame(0)).expect("frame 0").to_vec();
+        expected.extend(decoder.conceal());
+        expected.extend(decoder.decode(frame(2)).expect("frame 2"));
+        expected.extend(decoder.decode(frame(3)).expect("frame 3"));
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn a_false_header_does_not_swallow_the_packet_behind_it() {
+        let packets = encode_all(&speech_like(3));
+        let mut stream = packets[..H2_HEADER_BYTES + 1].to_vec();
+        stream.resize(10, 0x11);
+        stream.extend_from_slice(&packets);
+        for chunk in [stream.len(), 17] {
+            let mut receiver = Receiver::default();
+            let mut pcm = Vec::new();
+            for bytes in stream.chunks(chunk) {
+                receiver.push(bytes, &mut pcm);
+            }
+            assert_eq!(receiver.frames_decoded(), 3);
+            assert_eq!(receiver.frames_concealed(), 0);
+        }
+    }
+
+    #[test]
+    fn an_aligned_corrupt_packet_is_concealed_immediately() {
+        let mut packets = encode_all(&speech_like(2));
+        packets[PACKET_BYTES + 6] ^= 0x01;
+        let mut receiver = Receiver::default();
+        let mut pcm = Vec::new();
+        receiver.push(&packets, &mut pcm);
+        assert_eq!(receiver.frames_decoded(), 1);
+        assert_eq!(receiver.frames_concealed(), 1);
+        assert_eq!(pcm.len(), 2 * FRAME_SAMPLES);
     }
 }

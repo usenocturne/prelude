@@ -20,6 +20,7 @@ pub struct AutomaticProjectionRuntime {
     android_auto: Box<AndroidAutoRuntime>,
     wireless_carplay: Option<Box<WirelessCarPlayRuntime>>,
     active: Option<ActiveSession>,
+    waiting: Option<ActiveProtocol>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +90,7 @@ impl AutomaticProjectionRuntime {
             )?),
             wireless_carplay: None,
             active: None,
+            waiting: None,
         })
     }
 
@@ -114,6 +116,14 @@ impl AutomaticProjectionRuntime {
     fn active_runtime(&mut self) -> Option<&mut dyn ProjectionRuntime> {
         self.active
             .and_then(|session| self.runtime(session.protocol))
+    }
+
+    fn clear_waiting(&mut self) {
+        if let Some(protocol) = self.waiting.take()
+            && let Some(runtime) = self.runtime(protocol)
+        {
+            runtime.set_phone_presence(false);
+        }
     }
 
     fn stop_active(&mut self) -> Result<()> {
@@ -166,6 +176,8 @@ impl ProjectionRuntime for AutomaticProjectionRuntime {
     fn set_phone_presence(&mut self, present: bool) {
         if let Some(runtime) = self.active_runtime() {
             runtime.set_phone_presence(present);
+        } else if !present {
+            self.clear_waiting();
         }
     }
 
@@ -176,13 +188,22 @@ impl ProjectionRuntime for AutomaticProjectionRuntime {
             Some(active) if active != requested => self.stop_active()?,
             _ => {}
         }
-        self.runtime(requested.protocol)
+        if self.waiting != Some(requested.protocol) {
+            self.clear_waiting();
+        }
+        let started = self
+            .runtime(requested.protocol)
             .ok_or(crate::Error::Unsupported(
                 "wireless CarPlay is not enabled in this configuration",
             ))?
-            .start(device)?;
-        self.active = Some(requested);
-        Ok(())
+            .start(device);
+        if started.is_ok() {
+            self.active = Some(requested);
+            self.waiting = None;
+        } else if self.active.is_none() {
+            self.waiting = Some(requested.protocol);
+        }
+        started
     }
 
     fn audio_status(&mut self) -> AudioRuntimeSnapshot {
@@ -216,5 +237,26 @@ impl ProjectionRuntime for AutomaticProjectionRuntime {
     fn yields_to(&self, device: &ProjectionDevice) -> bool {
         self.active
             .is_some_and(|active| active.wireless && !device.is_wireless())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_phone_that_never_started_still_gives_up_the_screen_when_it_leaves() {
+        let Some(config) = crate::config::tests::live_config(include_str!(
+            "../../../image/meta-prelude/recipes-core/prelude/files/config-dev.toml"
+        )) else {
+            return;
+        };
+        let mut runtime = AutomaticProjectionRuntime::from_config(&config).expect("runtime");
+        runtime.waiting = Some(ActiveProtocol::AndroidAuto);
+        runtime.set_phone_presence(true);
+        assert_eq!(runtime.waiting, Some(ActiveProtocol::AndroidAuto));
+        runtime.set_phone_presence(false);
+        assert_eq!(runtime.waiting, None);
+        assert_eq!(runtime.active, None);
     }
 }

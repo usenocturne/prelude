@@ -206,6 +206,7 @@ struct BackendState {
 #[derive(Debug, Default)]
 struct MockBackend {
     scans: VecDeque<Vec<UsbDeviceSnapshot>>,
+    scan_delays: VecDeque<Duration>,
     handles: VecDeque<std::result::Result<MockHandle, rusb::Error>>,
     state: Arc<Mutex<BackendState>>,
 }
@@ -214,6 +215,9 @@ impl UsbBackend for MockBackend {
     type Handle = MockHandle;
 
     fn devices(&mut self) -> Result<Vec<UsbDeviceSnapshot>> {
+        if let Some(delay) = self.scan_delays.pop_front() {
+            std::thread::sleep(delay);
+        }
         if self.scans.len() > 1 {
             Ok(self.scans.pop_front().expect("scan present"))
         } else {
@@ -334,6 +338,7 @@ fn discovery_probes_phone_like_candidates_and_uses_positive_aoap() {
         ]]),
         handles: VecDeque::from([Ok(protocol_handle), Ok(second_protocol_handle)]),
         state: Arc::clone(&state),
+        ..MockBackend::default()
     };
 
     let found = discover_with_vendor_ids(
@@ -692,12 +697,23 @@ fn io_adapter_is_blocking_read_write_send_and_preserves_typed_errors() {
         Duration::from_secs(1),
     );
     let error = io.read(&mut [0_u8; 1]).expect_err("cancelled adapter read");
-    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
     assert!(
         error
             .get_ref()
             .and_then(|source| source.downcast_ref::<Error>())
             .is_some_and(|source| matches!(source, Error::Cancelled { .. }))
+    );
+    let error = io.write(&[1]).expect_err("cancelled adapter write");
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+    io.read_exact(&mut [0_u8; 1])
+        .expect_err("cancelled read_exact ends");
+    io.write_all(&[1]).expect_err("cancelled write_all ends");
+    assert!(
+        !handle
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Read(..) | Call::Write(..)))
     );
 }
 
@@ -766,4 +782,160 @@ fn cancelled_open_does_not_touch_usb() {
     .expect_err("cancelled setup");
     assert!(matches!(error, Error::Cancelled { .. }));
     assert!(state.lock().expect("backend state lock").opens.is_empty());
+}
+
+fn wait_for_reenumeration(
+    reenumeration: Duration,
+    scans: Vec<Vec<UsbDeviceSnapshot>>,
+    scan_delays: Vec<Duration>,
+) -> Result<UsbDeviceSnapshot> {
+    let mut backend = MockBackend {
+        scans: scans.into(),
+        scan_delays: scan_delays.into(),
+        handles: VecDeque::from([Ok(MockHandle::default()), Ok(MockHandle::default())]),
+        ..MockBackend::default()
+    };
+    let candidate = AoapCandidate {
+        device: device(2, &[4, 7], 0x04e8, 0x6860),
+        mode: AoapMode::Normal {
+            protocol_version: 2,
+        },
+    };
+    open_accessory(
+        &mut backend,
+        &candidate,
+        &AccessoryIdentity::default(),
+        AoapTimeouts {
+            reenumeration,
+            poll_interval: Duration::from_secs(1),
+            ..timeouts()
+        },
+        &CancellationToken::default(),
+    )
+    .map(|transport| transport.device().clone())
+}
+
+#[test]
+fn accessory_found_after_the_reenumeration_deadline_is_rejected() {
+    let matching = accessory(2, &[4, 7]);
+    let budget = Duration::from_millis(20);
+    for (scans, delays) in [
+        (vec![vec![matching.clone()]], vec![budget * 2]),
+        (vec![Vec::new(), vec![matching.clone()]], Vec::new()),
+    ] {
+        assert!(matches!(
+            wait_for_reenumeration(budget, scans, delays),
+            Err(Error::ReenumerationTimeout { .. })
+        ));
+    }
+    assert_eq!(
+        wait_for_reenumeration(Duration::ZERO, vec![vec![matching.clone()]], Vec::new())
+            .expect("a zero budget still polls once"),
+        matching
+    );
+}
+
+#[test]
+fn control_timeouts_outside_libusbs_range_are_rejected_before_usb_access() {
+    for timeout in [
+        Duration::ZERO,
+        Duration::from_micros(999),
+        Duration::from_millis(u64::from(u32::MAX) + 1),
+    ] {
+        let handle = MockHandle::default();
+        let state = Arc::new(Mutex::new(BackendState::default()));
+        let mut backend = MockBackend {
+            scans: VecDeque::from([vec![device(2, &[4, 7], 0x04e8, 0x6860)]]),
+            handles: VecDeque::from([Ok(handle.clone())]),
+            state: Arc::clone(&state),
+            ..MockBackend::default()
+        };
+        assert!(matches!(
+            discover(&mut backend, timeout, &CancellationToken::default()),
+            Err(Error::InvalidControlTimeout { .. })
+        ));
+        assert!(matches!(
+            run_handshake(
+                &mut handle.clone(),
+                &AccessoryIdentity::default(),
+                timeout,
+                &CancellationToken::default(),
+            ),
+            Err(Error::InvalidControlTimeout { .. })
+        ));
+        assert!(handle.calls().is_empty());
+        assert!(state.lock().expect("backend state lock").opens.is_empty());
+    }
+    for timeout in [
+        Duration::from_millis(1),
+        Duration::from_millis(u64::from(u32::MAX)),
+    ] {
+        run_handshake(
+            &mut MockHandle::default(),
+            &AccessoryIdentity::default(),
+            timeout,
+            &CancellationToken::default(),
+        )
+        .expect("timeout within range");
+    }
+}
+
+#[test]
+fn a_one_millisecond_budget_gets_one_transfer_and_a_zero_budget_gets_none() {
+    let handle = MockHandle::default();
+    handle
+        .0
+        .lock()
+        .expect("mock handle lock")
+        .read_results
+        .push_back(Ok(1));
+    let mut transport = open_mock_transport(&handle);
+    let cancellation = CancellationToken::default();
+    let budget = Duration::from_millis(1);
+    assert_eq!(
+        transport
+            .read(&mut [0_u8; 1], budget, &cancellation)
+            .expect("one read"),
+        1
+    );
+    transport
+        .write_all(&[1], budget, &cancellation)
+        .expect("one write");
+    let attempts = handle.calls().len();
+    assert!(
+        transport
+            .read(&mut [0_u8; 1], Duration::ZERO, &cancellation)
+            .is_err()
+    );
+    assert!(
+        transport
+            .write_all(&[1], Duration::ZERO, &cancellation)
+            .is_err()
+    );
+    assert_eq!(handle.calls().len(), attempts);
+}
+
+#[test]
+fn adapter_write_reports_the_accepted_prefix_and_write_all_keeps_one_deadline() {
+    let handle = MockHandle::default();
+    handle
+        .0
+        .lock()
+        .expect("mock handle lock")
+        .write_results
+        .extend([Ok(2), Err(rusb::Error::NoDevice)]);
+    let timeout = Duration::from_millis(20);
+    let mut io =
+        open_mock_transport(&handle).into_io(CancellationToken::default(), timeout, timeout);
+    assert_eq!(io.write(&[1, 2, 3, 4]).expect("accepted prefix"), 2);
+    let error = io.write(&[3, 4]).expect_err("disconnected");
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+
+    {
+        let mut state = handle.0.lock().expect("mock handle lock");
+        state.write_results.push_back(Ok(1));
+        state.stalled_writes = true;
+    }
+    let error = io.write_all(&[1, 2]).expect_err("stalled tail");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
 }

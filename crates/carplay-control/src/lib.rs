@@ -10,8 +10,8 @@ mod session;
 pub use control_event::{ControlEvent, ControlEventDecoder, SiriSpeechMode, VideoProxyOffer};
 pub use error::{Error, Result};
 pub use event::{
-    AirPlayEvent, AirPlayEventKind, EventChannelEncoder, InputWireSession, MonotonicTimestamp,
-    SiriAction, TouchAction,
+    AirPlayEvent, AirPlayEventKind, EventChannelEncoder, InputWireSession, MAXIMUM_IAP_MESSAGE,
+    MonotonicTimestamp, SiriAction, TouchAction,
 };
 pub use hid::{
     CARPLAY_HEIGHT_MAX, CARPLAY_WIDTH_MAX, HidDeviceDeclaration, HidDeviceKind, KNOB_HID_UID,

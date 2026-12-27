@@ -325,6 +325,7 @@ pub struct AirPlayReceiver<S: MfiSigner> {
     recent_cseqs: VecDeque<u64>,
     session_ports: Option<SessionPorts>,
     streams: BTreeMap<StreamKey, NegotiatedStream>,
+    next_data_stream_id: u64,
     audio_feedback: Vec<AudioFeedbackStream>,
     parameters: BTreeMap<String, String>,
 }
@@ -394,6 +395,7 @@ impl<S: MfiSigner> AirPlayReceiver<S> {
             recent_cseqs: VecDeque::with_capacity(RECENT_CSEQ_WINDOW),
             session_ports: None,
             streams: BTreeMap::new(),
+            next_data_stream_id: 1,
             audio_feedback: Vec::new(),
             parameters: BTreeMap::new(),
         })
@@ -1002,22 +1004,7 @@ impl<S: MfiSigner> AirPlayReceiver<S> {
                 ));
             }
         };
-        let open_data_channels = self
-            .streams
-            .values()
-            .filter(|stream| stream.descriptor.stream_type() == DATA_CHANNEL_STREAM_TYPE)
-            .count();
-        let mut next_stream_id = open_data_channels as u64 + 1;
-        for descriptor in &mut descriptors {
-            match descriptor {
-                StreamDescriptor::MessageChannel(channel) => {
-                    channel.stream_id = next_stream_id;
-                    next_stream_id += 1;
-                }
-                StreamDescriptor::DataChannel(_) => next_stream_id += 1,
-                StreamDescriptor::Screen(_) | StreamDescriptor::Audio(_) => {}
-            }
-        }
+        let data_stream_ids = self.assign_data_stream_ids(&mut descriptors);
         let mut keys = BTreeSet::new();
         for descriptor in &descriptors {
             if !keys.insert(descriptor.key()) || self.streams.contains_key(&descriptor.key()) {
@@ -1041,7 +1028,7 @@ impl<S: MfiSigner> AirPlayReceiver<S> {
             negotiated.push((descriptor, ports));
         }
         let response_body =
-            streams_setup_response(&negotiated, open_data_channels, self.limits.plist)?;
+            streams_setup_response(&negotiated, &data_stream_ids, self.limits.plist)?;
         let mut events = Vec::with_capacity(negotiated.len());
         for (descriptor, ports) in negotiated {
             events.push(ReceiverEvent::StreamNegotiated {
@@ -1060,6 +1047,35 @@ impl<S: MfiSigner> AirPlayReceiver<S> {
             events,
             control_keys: None,
         })
+    }
+
+    fn assign_data_stream_ids(&mut self, descriptors: &mut [StreamDescriptor]) -> Vec<Option<u64>> {
+        let socket_seed = |descriptor: &StreamDescriptor| match descriptor {
+            StreamDescriptor::DataChannel(channel) => Some(channel.seed),
+            _ => None,
+        };
+        let seeds = self
+            .active_streams()
+            .chain(descriptors.iter())
+            .filter_map(socket_seed)
+            .collect::<BTreeSet<_>>();
+        descriptors
+            .iter_mut()
+            .map(|descriptor| {
+                if descriptor.stream_type() != DATA_CHANNEL_STREAM_TYPE {
+                    return None;
+                }
+                if let StreamDescriptor::MessageChannel(channel) = descriptor {
+                    while seeds.contains(&self.next_data_stream_id) {
+                        self.next_data_stream_id += 1;
+                    }
+                    channel.stream_id = self.next_data_stream_id;
+                }
+                let id = self.next_data_stream_id;
+                self.next_data_stream_id += 1;
+                Some(id)
+            })
+            .collect()
     }
 
     fn record(&mut self, request: &RtspRequest) -> ReceiverOutput {
@@ -1117,6 +1133,13 @@ impl<S: MfiSigner> AirPlayReceiver<S> {
             }
             BTreeMap::new()
         };
+        let added = text_values
+            .keys()
+            .filter(|name| !self.parameters.contains_key(*name))
+            .count();
+        if self.parameters.len() + added > self.limits.maximum_parameter_fields {
+            return self.reject(400, "Bad Request", "too many retained parameters");
+        }
         self.parameters.extend(text_values.clone());
         let packet = ParameterPacket {
             content_type,
@@ -1639,14 +1662,17 @@ fn session_setup_response(
 
 fn streams_setup_response(
     negotiated: &[(StreamDescriptor, StreamPorts)],
-    open_data_channels: usize,
+    data_stream_ids: &[Option<u64>],
     limits: PlistLimits,
 ) -> Result<Vec<u8>> {
-    let mut next_data_stream_id = open_data_channels as u64 + 1;
     let streams = negotiated
         .iter()
-        .map(|(descriptor, ports)| {
+        .zip(data_stream_ids)
+        .map(|((descriptor, ports), data_stream_id)| {
             let mut dictionary = Dictionary::new();
+            if let Some(id) = data_stream_id {
+                dictionary.insert("streamID".to_owned(), Value::Integer((*id).into()));
+            }
             dictionary.insert(
                 "type".to_owned(),
                 Value::Integer(u64::from(descriptor.stream_type()).into()),
@@ -1660,22 +1686,11 @@ fn streams_setup_response(
                 }
                 StreamPorts::DataChannel { data_port } => {
                     dictionary.insert(
-                        "streamID".to_owned(),
-                        Value::Integer(next_data_stream_id.into()),
-                    );
-                    next_data_stream_id += 1;
-                    dictionary.insert(
                         "dataPort".to_owned(),
                         Value::Integer(u64::from(data_port.get()).into()),
                     );
                 }
-                StreamPorts::MessageChannel => {
-                    dictionary.insert(
-                        "streamID".to_owned(),
-                        Value::Integer(descriptor.connection_id().into()),
-                    );
-                    next_data_stream_id += 1;
-                }
+                StreamPorts::MessageChannel => {}
                 StreamPorts::Audio {
                     data_port,
                     control_port,
@@ -3135,5 +3150,70 @@ mod tests {
             .expect("malformed teardown");
         assert_eq!(malformed.response.status, 400);
         assert_eq!(receiver.state(), ReceiverState::Failed);
+    }
+
+    #[test]
+    fn data_stream_ids_are_unique_for_the_session_and_avoid_socket_seeds() {
+        let message = || {
+            StreamDescriptor::MessageChannel(MessageChannelDescriptor {
+                stream_id: 0,
+                client_type_uuid: "type".to_owned(),
+                client_uuid: None,
+            })
+        };
+        let socket = |seed| {
+            StreamDescriptor::DataChannel(DataChannelDescriptor {
+                seed,
+                channel_id: None,
+                client_type_uuid: None,
+            })
+        };
+        let (_temporary, mut receiver) = new_receiver();
+        let mut negotiate = |mut batch: Vec<StreamDescriptor>| {
+            let ids = receiver.assign_data_stream_ids(&mut batch);
+            for descriptor in &batch {
+                let previous = receiver.streams.insert(
+                    descriptor.key(),
+                    NegotiatedStream {
+                        descriptor: descriptor.clone(),
+                    },
+                );
+                assert!(previous.is_none(), "{descriptor:?} reused a live key");
+            }
+            if batch.len() == 2 {
+                receiver.streams.remove(&batch[0].key());
+            }
+            ids.into_iter().flatten().collect::<Vec<_>>()
+        };
+        assert_eq!(negotiate(vec![message(), message()]), [1, 2]);
+        assert_eq!(negotiate(vec![message()]), [3]);
+        assert_eq!(negotiate(vec![message(), message(), socket(4)]), [5, 6, 7]);
+        assert_eq!(negotiate(vec![socket(9)]), [8]);
+        assert_eq!(negotiate(vec![message()]), [10]);
+    }
+
+    #[test]
+    fn retained_parameter_names_are_bounded_across_requests() {
+        let (_temporary, mut receiver) = new_receiver();
+        let maximum = receiver.limits.maximum_parameter_fields;
+        let mut send = |body: String| {
+            receiver.state = ReceiverState::Recording;
+            let mut request = request("SET_PARAMETER", "/", 1, None, false, body.into_bytes());
+            request.headers.insert(
+                "content-type".to_owned(),
+                TEXT_PARAMETERS_CONTENT_TYPE.to_owned(),
+            );
+            let status = receiver.set_parameter(&request).response.status;
+            (status, receiver.parameters.clone())
+        };
+        for index in 0..maximum {
+            assert_eq!(send(format!("name{index}: 0\r\n")).0, 200);
+        }
+        let (status, retained) = send("name0: 1\r\n".to_owned());
+        assert_eq!(status, 200);
+        assert_eq!(retained["name0"], "1");
+        let (status, unchanged) = send("name0: 2\r\nextra: 1\r\n".to_owned());
+        assert_eq!(status, 400);
+        assert_eq!(unchanged, retained);
     }
 }

@@ -40,6 +40,7 @@ mod status_screen;
 mod usb_monitor;
 mod wired_runtime;
 mod wireless_carplay;
+mod wireless_phones;
 mod wireless_runtime;
 
 pub use android_auto_runtime::AndroidAutoRuntime;
@@ -78,10 +79,10 @@ pub use wired_runtime::{
     configured_worker_stop_bound,
 };
 pub use wireless_carplay::WirelessCarPlayRuntime;
-pub use wireless_runtime::{
-    AccessPointInfo, WirelessAndroidAutoPhone, WirelessCarPlayPhone, WirelessLease, WirelessPhone,
-    WirelessPhoneDirectory, WirelessPhones, WirelessService,
+pub use wireless_phones::{
+    WirelessAndroidAutoPhone, WirelessCarPlayPhone, WirelessLease, WirelessPhone, WirelessPhones,
 };
+pub use wireless_runtime::{AccessPointInfo, WirelessPhoneDirectory, WirelessService};
 
 #[cfg(all(target_os = "linux", feature = "linux-media"))]
 pub fn preflight_configured_audio_output(config: &DaemonConfig) -> Result<()> {

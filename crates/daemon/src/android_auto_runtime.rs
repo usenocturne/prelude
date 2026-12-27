@@ -16,8 +16,8 @@ use std::{
 };
 
 use platform_superbird::{
-    AmbientLightState, DeviceRole, KnobInputButton, LocalInputAction, MonotonicMicros,
-    PlatformInputEvent, PlatformInputEventKind, ResetReason, RotaryDirection, TouchInputPhase,
+    AmbientLightState, KnobInputButton, LocalInputAction, PlatformInputEvent,
+    PlatformInputEventKind, RotaryDirection, TouchInputPhase,
 };
 #[cfg(all(target_os = "linux", feature = "linux-media"))]
 use prelude_android_auto::{
@@ -52,11 +52,11 @@ use platform_superbird::{LinuxInputBackend, LinuxInputConfig};
 #[cfg(all(target_os = "linux", feature = "linux-media"))]
 use prelude_media::{
     AudioBackendFailureKind, AudioBackendTelemetrySnapshot, AudioOutputDelaySource,
-    AudioStreamConfig, LinuxAudioBackend, LinuxAudioBackendConfig, LinuxDisplayHandle,
-    LinuxMicrophoneBackend, LinuxMicrophoneBackendConfig, LinuxVideoBackend,
-    LinuxVideoBackendConfig, MicrophoneBackendEvent, MicrophoneCodec, MicrophoneConfig,
-    MicrophoneInputRoute, MicrophonePacketizer, VideoBackendEvent, VideoFrameDisposition,
-    VideoSynchronizationTelemetry, VideoSynchronizationTelemetrySnapshot,
+    LinuxAudioBackend, LinuxAudioBackendConfig, LinuxDisplayHandle, LinuxMicrophoneBackend,
+    LinuxMicrophoneBackendConfig, LinuxVideoBackend, LinuxVideoBackendConfig,
+    MicrophoneBackendEvent, MicrophoneCodec, MicrophoneConfig, MicrophoneInputRoute,
+    MicrophonePacketizer, VideoBackendEvent, VideoFrameDisposition, VideoSynchronizationTelemetry,
+    VideoSynchronizationTelemetrySnapshot,
 };
 
 #[cfg(all(target_os = "linux", feature = "linux-media"))]
@@ -95,7 +95,6 @@ const AUDIO_MEDIA_RATE: u32 = 48_000;
 const AUDIO_VOICE_RATE: u32 = 16_000;
 const AUDIO_MEDIA_CHANNELS: u8 = 2;
 const AUDIO_VOICE_CHANNELS: u8 = 1;
-const AUDIO_PLAYOUT_LATENCY_MS: u32 = 200;
 const MICROPHONE_FRAME_DURATION_MICROS: u32 = 20_000;
 const MICROPHONE_MAXIMUM_FRAME_BYTES: usize = 4_096;
 const MICROPHONE_MAXIMUM_BUFFER_BYTES: usize = 16 * 1024;
@@ -450,7 +449,8 @@ impl AndroidAutoRuntime {
             return Ok(());
         };
         let projection_active = status != DisplayStatus::WaitingForPhone;
-        if self.display_status == Some(status) {
+        let claiming = projection_active && !display.projection_active();
+        if self.display_status == Some(status) && !claiming {
             display
                 .set_projection_active(projection_active)
                 .map_err(|error| {
@@ -467,16 +467,11 @@ impl AndroidAutoRuntime {
                 ))
             },
         )?;
-        display.set_waiting_overlay(overlay).map_err(|error| {
-            Error::Runtime(format!(
-                "setting the Android Auto status overlay failed: {error}"
-            ))
-        })?;
         display
-            .set_projection_active(projection_active)
+            .publish_projection_status(overlay, projection_active)
             .map_err(|error| {
                 Error::Runtime(format!(
-                    "updating the Android Auto projection activity state failed: {error}"
+                    "setting the Android Auto status overlay failed: {error}"
                 ))
             })?;
         self.display_status = Some(status);
@@ -1471,6 +1466,7 @@ impl AudioIngressWindow {
 #[derive(Debug)]
 struct InputMapper {
     touches: BTreeMap<u8, TouchPointer>,
+    held_buttons: Vec<ProtocolButton>,
     siri_longpress_sent: bool,
     presets: PresetBindings,
 }
@@ -1487,6 +1483,7 @@ impl InputMapper {
     fn new(presets: PresetBindings) -> Self {
         Self {
             touches: BTreeMap::new(),
+            held_buttons: Vec::new(),
             siri_longpress_sent: false,
             presets,
         }
@@ -1508,12 +1505,23 @@ impl InputMapper {
                 y,
             )),
             PlatformInputEventKind::KnobButton { button, pressed } => {
+                let button = match button {
+                    KnobInputButton::Back => ProtocolButton::Back,
+                    KnobInputButton::Select => ProtocolButton::DpadCenter,
+                };
+                let held = self.held_buttons.iter().position(|held| *held == button);
+                match (held, pressed) {
+                    (None, true) => self.held_buttons.push(button),
+                    (Some(index), false) => {
+                        self.held_buttons.remove(index);
+                    }
+                    (Some(_), true) | (None, false) => {
+                        return InputDisposition::Protocol(Vec::new());
+                    }
+                }
                 InputDisposition::Protocol(vec![Command::Button {
                     timestamp_micros,
-                    button: match button {
-                        KnobInputButton::Back => ProtocolButton::Back,
-                        KnobInputButton::Select => ProtocolButton::DpadCenter,
-                    },
+                    button,
                     down: pressed,
                     longpress: false,
                 }])
@@ -1590,26 +1598,41 @@ impl InputMapper {
                 InputDisposition::Protocol(commands)
             }
             PlatformInputEventKind::Reset { .. } => {
-                self.siri_longpress_sent = false;
-                let mut commands = Vec::new();
-                while let Some((&contact_id, _)) = self.touches.last_key_value() {
-                    let pointers = self.touches.values().copied().collect::<Vec<_>>();
-                    let action_index = u32::try_from(pointers.len().saturating_sub(1)).unwrap_or(0);
-                    commands.push(Command::Touch {
-                        timestamp_micros,
-                        action: if pointers.len() == 1 {
-                            TouchAction::Up
-                        } else {
-                            TouchAction::PointerUp
-                        },
-                        action_index,
-                        pointers,
-                    });
-                    self.touches.remove(&contact_id);
-                }
-                InputDisposition::Reset(commands)
+                InputDisposition::Reset(self.release_touches(timestamp_micros))
             }
         }
+    }
+
+    fn release_all(&mut self, timestamp_micros: u64) -> Vec<Command> {
+        let mut commands = self.release_touches(timestamp_micros);
+        commands.extend(self.held_buttons.drain(..).map(|button| Command::Button {
+            timestamp_micros,
+            button,
+            down: false,
+            longpress: false,
+        }));
+        commands
+    }
+
+    fn release_touches(&mut self, timestamp_micros: u64) -> Vec<Command> {
+        self.siri_longpress_sent = false;
+        let mut commands = Vec::new();
+        while let Some((&contact_id, _)) = self.touches.last_key_value() {
+            let pointers = self.touches.values().copied().collect::<Vec<_>>();
+            let action_index = u32::try_from(pointers.len().saturating_sub(1)).unwrap_or(0);
+            commands.push(Command::Touch {
+                timestamp_micros,
+                action: if pointers.len() == 1 {
+                    TouchAction::Up
+                } else {
+                    TouchAction::PointerUp
+                },
+                action_index,
+                pointers,
+            });
+            self.touches.remove(&contact_id);
+        }
+        commands
     }
 
     fn map_touch(
@@ -1620,6 +1643,9 @@ impl InputMapper {
         x: u16,
         y: u16,
     ) -> Vec<Command> {
+        if phase != TouchInputPhase::Down && !self.touches.contains_key(&contact_id) {
+            return Vec::new();
+        }
         let was_empty = self.touches.is_empty();
         self.touches.insert(
             contact_id,
@@ -1653,6 +1679,25 @@ impl InputMapper {
             pointers,
         }]
     }
+}
+
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "linux-media")),
+    allow(dead_code)
+)]
+fn is_codec_evidence(component: Option<&str>) -> bool {
+    component != Some("video renderer")
+}
+
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "linux-media")),
+    allow(dead_code)
+)]
+fn withdraw_microphone(progress: &SharedProgress) {
+    update_progress(progress, |progress| {
+        progress.microphone_negotiated = false;
+        progress.microphone_ready = false;
+    });
 }
 
 fn media_key_pair(timestamp_micros: u64, key: MediaKey) -> Vec<Command> {
@@ -1786,21 +1831,9 @@ impl LiveMedia {
         LinuxVideoBackend::preflight_with_display(video_config, display.as_ref())
             .map_err(|error| format!("Android Auto video preflight failed: {error}"))?;
         let streams = [
-            AudioStreamConfig::with_negotiated_latency(
-                AudioStreamId::Main,
-                AUDIO_MEDIA_FORMAT,
-                Some(AUDIO_PLAYOUT_LATENCY_MS),
-            ),
-            AudioStreamConfig::with_negotiated_latency(
-                AudioStreamId::Alternate,
-                AUDIO_VOICE_FORMAT,
-                Some(AUDIO_PLAYOUT_LATENCY_MS),
-            ),
-            AudioStreamConfig::with_negotiated_latency(
-                AudioStreamId::High,
-                AUDIO_VOICE_FORMAT,
-                Some(AUDIO_PLAYOUT_LATENCY_MS),
-            ),
+            (AudioStreamId::Main, AUDIO_MEDIA_FORMAT),
+            (AudioStreamId::Alternate, AUDIO_VOICE_FORMAT),
+            (AudioStreamId::High, AUDIO_VOICE_FORMAT),
         ];
         let audio =
             if audio_output {
@@ -1810,13 +1843,7 @@ impl LiveMedia {
                     .ok_or_else(|| "Android Auto USB DAC matcher is not configured".to_owned())?
                     .matcher()
                     .map_err(|error| format!("Android Auto USB DAC matcher is invalid: {error}"))?;
-                let mut audio_config = LinuxAudioBackendConfig::new(
-                    matcher,
-                    streams
-                        .iter()
-                        .map(|stream| (stream.stream_id, stream.format_id))
-                        .collect(),
-                );
+                let mut audio_config = LinuxAudioBackendConfig::new(matcher, streams.to_vec());
                 audio_config.equalizer = config.equalizer.clone();
                 audio_config.command_capacity = 64;
                 Some(LinuxAudioBackend::start(audio_config).map_err(|error| {
@@ -1950,8 +1977,18 @@ impl LiveMedia {
         }
     }
 
-    fn video_failed(&mut self, message: String) -> String {
-        self.video_failure.get_or_insert_with(|| message.clone());
+    fn video_failed(&mut self, component: Option<&str>, message: String) -> String {
+        let reported = component.map(str::to_owned).or_else(|| {
+            let error = self.video.as_ref()?.try_error().ok()??;
+            Some(error.component.to_owned())
+        });
+        let display_failed = self
+            .display
+            .as_ref()
+            .is_some_and(|display| display.check().is_err());
+        if !display_failed && is_codec_evidence(reported.as_deref()) {
+            self.video_failure.get_or_insert_with(|| message.clone());
+        }
         message
     }
 
@@ -1963,7 +2000,7 @@ impl LiveMedia {
     ) -> std::result::Result<(), String> {
         let disposition = match self.decode_video(timestamp, annex_b) {
             Ok(disposition) => disposition,
-            Err(error) => return Err(self.video_failed(error)),
+            Err(error) => return Err(self.video_failed(None, error)),
         };
         let Some(disposition) = disposition else {
             if self.video_configuration.is_none() {
@@ -2164,6 +2201,7 @@ impl LiveMedia {
                         error = %error,
                         "Android Auto microphone capture could not start; keeping projection alive"
                     );
+                    withdraw_microphone(&self.progress);
                     update_audio_status(&self.status, |status| {
                         status.microphone.capture_running = false;
                         status.microphone.ready = false;
@@ -2232,19 +2270,7 @@ impl LiveMedia {
             .as_ref()
             .is_some_and(LinuxDisplayHandle::host_ui_active);
         if input_suppressed && !self.input_suppressed {
-            let reset = self.input_mapper.map(PlatformInputEvent {
-                timestamp: MonotonicMicros(self.last_input_timestamp),
-                kind: PlatformInputEventKind::Reset {
-                    role: DeviceRole::Touch,
-                    reason: ResetReason::Cancelled,
-                },
-            });
-            let InputDisposition::Reset(commands) = reset else {
-                return Err(
-                    "Android Auto input reset did not produce a reset disposition".to_owned(),
-                );
-            };
-            for command in commands {
+            for command in self.input_mapper.release_all(self.last_input_timestamp) {
                 session.send(command).map_err(|error| {
                     format!("releasing Android Auto input for host settings failed: {error}")
                 })?;
@@ -2296,10 +2322,13 @@ impl LiveMedia {
                 .try_error()
                 .map_err(|error| format!("polling Android Auto video errors failed: {error}"))?
             {
-                return Err(self.video_failed(format!(
-                    "Android Auto video backend {} failed: {}",
-                    error.component, error.message
-                )));
+                return Err(self.video_failed(
+                    Some(error.component),
+                    format!(
+                        "Android Auto video backend {} failed: {}",
+                        error.component, error.message
+                    ),
+                ));
             }
             while let Some(event) = video
                 .try_event()
@@ -2357,6 +2386,7 @@ impl LiveMedia {
                 error = %error.message,
                 "Android Auto microphone backend stopped; keeping projection alive"
             );
+            withdraw_microphone(&self.progress);
             if let Some(microphone) = self.microphone.take()
                 && let Err(shutdown_error) = microphone.shutdown()
             {
@@ -3212,6 +3242,10 @@ impl std::io::Write for UsbPipedIo {
         self.outbound.write(bytes)
     }
 
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.outbound.write_all(bytes)
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         self.outbound.flush()
     }
@@ -3489,6 +3523,13 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
                 set_session_state(progress, session.state(), session.protocol_version());
             }
             for event in events {
+                if matches!(
+                    session.state(),
+                    SessionState::Closing | SessionState::Closed
+                ) && !matches!(event, Event::Disconnected { .. })
+                {
+                    continue;
+                }
                 update_progress(progress, |progress| {
                     progress.protocol_events = progress.protocol_events.saturating_add(1);
                 });
@@ -3570,11 +3611,14 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
                     Event::Battery { .. } => {}
                     Event::BluetoothPairing { phone_address } => {
                         let phone = phone_address.as_deref().unwrap_or("unknown");
-                        let paired = phone_address
-                            .as_deref()
-                            .zip(hands_free.as_ref())
-                            .and_then(|(address, hands_free)| hands_free.is_paired(address))
-                            .unwrap_or(false);
+                        let outstanding = pairing_phone.as_ref().map(|(_, _, paired)| *paired);
+                        let paired = outstanding.unwrap_or_else(|| {
+                            phone_address
+                                .as_deref()
+                                .zip(hands_free.as_ref())
+                                .and_then(|(address, hands_free)| hands_free.is_paired(address))
+                                .unwrap_or(false)
+                        });
                         tracing::info!(
                             phone,
                             paired,
@@ -3583,10 +3627,14 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
                         session.answer_bluetooth_pairing(paired).map_err(|error| {
                             format!("answering the Bluetooth pairing request failed: {error}")
                         })?;
-                        if let Some((address, hands_free)) =
-                            phone_address.as_deref().zip(hands_free.as_ref())
+                        if outstanding.is_some() {
+                            continue;
+                        }
+                        if wireless_peer.is_none()
+                            && let Some((address, hands_free)) =
+                                phone_address.as_deref().zip(hands_free.as_ref())
                         {
-                            hands_free.remember_phone(address);
+                            hands_free.remember_phone(address, Instant::now());
                         }
                         if paired
                             && let Some((address, hands_free)) =
@@ -3652,13 +3700,7 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
                 let started = Instant::now();
                 media.poll(&mut session, controls)?;
                 media.record_busy(started);
-                let video_started = match session.video_codec() {
-                    VideoCodec::H264 => progress
-                        .lock()
-                        .is_ok_and(|progress| progress.video_frames > 0),
-                    VideoCodec::H265 => media.first_frame_rendered,
-                };
-                if video_started {
+                if media.first_frame_rendered {
                     first_video = None;
                 }
                 if let Some(watchdog) = first_video.as_mut() {
@@ -3666,7 +3708,7 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
                         FirstVideoAction::Wait => {}
                         FirstVideoAction::RequestKeyFrame => {
                             tracing::warn!(
-                                "Android Auto phone has sent no video since connecting; requesting a keyframe"
+                                "no Android Auto video on screen since connecting; requesting a keyframe"
                             );
                             session.send(Command::RequestKeyFrame).map_err(|error| {
                                 format!("requesting first Android Auto keyframe failed: {error}")
@@ -3679,14 +3721,14 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
                         FirstVideoAction::Expired => {
                             tracing::warn!(
                                 codec = session.video_codec().name(),
-                                "Android Auto phone sent no video after connecting; restarting the session"
+                                "no Android Auto video on screen after connecting; restarting the session"
                             );
                             hevc_failure = Some(format!(
                                 "no video on screen within {:?} of connecting",
                                 FirstVideoWatchdog::TIMEOUT
                             ));
                             return Err(format!(
-                                "Android Auto phone sent no video within {:?} of connecting",
+                                "no Android Auto video on screen within {:?} of connecting",
                                 FirstVideoWatchdog::TIMEOUT
                             ));
                         }
@@ -3698,17 +3740,19 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
                 .night_mode()
                 .is_some_and(|current| current != desired_night_mode)
             {
-                session
+                let updated = session
                     .set_night_mode(desired_night_mode)
                     .map_err(|error| {
                         format!(
                             "updating Android Auto night mode from ambient light failed: {error}"
                         )
                     })?;
-                tracing::debug!(
-                    enabled = desired_night_mode,
-                    "updated Android Auto night mode from ambient light"
-                );
+                if updated {
+                    tracing::debug!(
+                        enabled = desired_night_mode,
+                        "updated Android Auto night mode from ambient light"
+                    );
+                }
             }
         }
         if disconnect_reason == Some(DisconnectReason::PeerShutdown) {
@@ -3810,23 +3854,11 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
         }
     })();
 
-    if let (Some(phone), Err(error)) = (hevc_phone.as_deref(), &session_result) {
-        let video_shown = media
-            .as_ref()
-            .is_some_and(|media| media.first_frame_rendered);
-        let reason = hevc_failure
-            .or_else(|| media.as_mut().and_then(|media| media.video_failure.take()))
-            .or_else(|| {
-                (!video_shown).then(|| {
-                    format!(
-                        "session ended before any video was shown: {}",
-                        error.chars().take(200).collect::<String>()
-                    )
-                })
-            });
-        if let Some(reason) = reason {
-            video_codecs.record_hevc_failure(phone, &reason);
-        }
+    if let (Some(phone), Err(_)) = (hevc_phone.as_deref(), &session_result)
+        && let Some(reason) =
+            hevc_failure.or_else(|| media.as_mut().and_then(|media| media.video_failure.take()))
+    {
+        video_codecs.record_hevc_failure(phone, &reason);
     }
     let media_result = media.map_or(Ok(()), LiveMedia::shutdown);
     Ok((session_result.and(media_result), session.into_inner()))
@@ -3849,10 +3881,11 @@ mod tests {
 
     #[test]
     fn saved_dock_sets_android_auto_layout_without_changing_the_shared_density() {
-        let mut config = DaemonConfig::from_toml(include_str!(
+        let Some(mut config) = crate::config::tests::live_config(include_str!(
             "../../../image/meta-prelude/recipes-core/prelude/files/config-dev.toml"
-        ))
-        .expect("live packaged config");
+        )) else {
+            return;
+        };
         for (dock, position, density) in [
             ("left", DriverPosition::Left, 171),
             ("right", DriverPosition::Right, 171),
@@ -4519,5 +4552,114 @@ mod tests {
             "join handle remains owned after timeout"
         );
         slow.join().expect("slow worker cleanup");
+    }
+
+    #[test]
+    fn knob_buttons_get_exactly_one_release_across_settings() {
+        for button in [KnobInputButton::Select, KnobInputButton::Back] {
+            let knob = |pressed| PlatformInputEventKind::KnobButton { button, pressed };
+            let mut mapper = InputMapper::new(PresetBindings::default());
+            assert!(matches!(
+                mapper.map(input(1, knob(true))),
+                InputDisposition::Protocol(commands) if commands.len() == 1
+            ));
+            assert!(matches!(
+                mapper.release_all(2).as_slice(),
+                [Command::Button { down: false, .. }]
+            ));
+            assert!(mapper.release_all(3).is_empty());
+            assert_eq!(
+                mapper.map(input(4, knob(false))),
+                InputDisposition::Protocol(Vec::new())
+            );
+
+            mapper.map(input(5, knob(true)));
+            assert!(matches!(
+                mapper.map(input(6, knob(false))),
+                InputDisposition::Protocol(commands) if commands.len() == 1
+            ));
+            assert!(matches!(
+                mapper.map(input(
+                    7,
+                    PlatformInputEventKind::Reset {
+                        role: DeviceRole::GpioKeys,
+                        reason: ResetReason::SynDropped,
+                    }
+                )),
+                InputDisposition::Reset(commands) if commands.is_empty()
+            ));
+        }
+    }
+
+    #[test]
+    fn touches_without_a_press_are_ignored() {
+        let mut mapper = InputMapper::new(PresetBindings::default());
+        let touch = |contact_id, phase, x| PlatformInputEventKind::Touch {
+            contact_id,
+            phase,
+            x,
+            y: 5,
+        };
+        for phase in [TouchInputPhase::Move, TouchInputPhase::Up] {
+            assert_eq!(
+                mapper.map(input(1, touch(0, phase, 9))),
+                InputDisposition::Protocol(Vec::new())
+            );
+        }
+        mapper.map(input(2, touch(1, TouchInputPhase::Down, 40)));
+        mapper.map(input(3, touch(0, TouchInputPhase::Down, 10)));
+        mapper.map(input(4, touch(0, TouchInputPhase::Up, 12)));
+        let InputDisposition::Protocol(commands) =
+            mapper.map(input(5, touch(1, TouchInputPhase::Up, 44)))
+        else {
+            panic!("a tracked release is forwarded");
+        };
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::Touch { action: TouchAction::Up, pointers, .. }]
+                if pointers.len() == 1 && pointers[0].x == 44
+        ));
+    }
+
+    #[test]
+    fn a_failed_microphone_withdraws_its_capability() {
+        let progress = Arc::new(Mutex::new(WorkerProgress {
+            microphone_negotiated: true,
+            microphone_ready: true,
+            ..WorkerProgress::default()
+        }));
+        withdraw_microphone(&progress);
+        let progress = progress.lock().expect("progress");
+        assert!(!progress.microphone_ready);
+        assert!(!progress.microphone_negotiated);
+    }
+
+    #[test]
+    fn only_decoder_failures_count_against_a_codec() {
+        assert!(!is_codec_evidence(Some("video renderer")));
+        for component in [
+            Some("video"),
+            Some("hardware video decoder"),
+            Some("video startup gate"),
+            None,
+        ] {
+            assert!(is_codec_evidence(component));
+        }
+    }
+
+    #[test]
+    fn android_auto_pcm_plays_out_immediately() {
+        let plan = prelude_media::AudioMixerPlan::new(&[
+            (AudioStreamId::Main, AUDIO_MEDIA_FORMAT),
+            (AudioStreamId::Alternate, AUDIO_VOICE_FORMAT),
+            (AudioStreamId::High, AUDIO_VOICE_FORMAT),
+        ])
+        .expect("mixer plan");
+        assert_eq!(plan.streams.len(), 3);
+        assert!(
+            plan.streams
+                .iter()
+                .all(|stream| stream.playout_latency_ms == 0)
+        );
     }
 }

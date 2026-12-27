@@ -120,20 +120,20 @@ impl WaylandPresenter {
         uv_plane: &[u8],
         y_pitch: usize,
         uv_pitch: usize,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.ensure_buffer_available()?;
         let width = usize::try_from(self.state.width).map_err(|_| "invalid Wayland width")?;
         let height = usize::try_from(self.state.height).map_err(|_| "invalid Wayland height")?;
-        self.state.present(&self.event_queue.handle(), |canvas| {
+        let committed = self.state.present(&self.event_queue.handle(), |canvas| {
             copy_nv12_to_shm(y_plane, uv_plane, y_pitch, uv_pitch, width, height, canvas)
         })?;
         self.connection
             .flush()
             .map_err(|error| format!("cannot flush Wayland frame: {error}"))?;
-        Ok(())
+        Ok(committed)
     }
 
-    pub(crate) fn present_packed_nv12(&mut self, frame: &[u8]) -> Result<(), String> {
+    pub(crate) fn present_packed_nv12(&mut self, frame: &[u8]) -> Result<bool, String> {
         self.ensure_buffer_available()?;
         let width = usize::try_from(self.state.width).map_err(|_| "invalid Wayland width")?;
         let height = usize::try_from(self.state.height).map_err(|_| "invalid Wayland height")?;
@@ -144,26 +144,28 @@ impl WaylandPresenter {
                 frame.len()
             ));
         }
-        self.state.present(&self.event_queue.handle(), |canvas| {
+        let committed = self.state.present(&self.event_queue.handle(), |canvas| {
             canvas.copy_from_slice(frame);
             Ok(())
         })?;
         self.connection
             .flush()
-            .map_err(|error| format!("cannot flush Wayland frame: {error}"))
+            .map_err(|error| format!("cannot flush Wayland frame: {error}"))?;
+        Ok(committed)
     }
 
-    pub(crate) fn clear(&mut self) -> Result<(), String> {
+    pub(crate) fn clear(&mut self) -> Result<bool, String> {
         self.ensure_buffer_available()?;
         let width = usize::try_from(self.state.width).map_err(|_| "invalid Wayland width")?;
         let height = usize::try_from(self.state.height).map_err(|_| "invalid Wayland height")?;
-        self.state.present(&self.event_queue.handle(), |canvas| {
+        let committed = self.state.present(&self.event_queue.handle(), |canvas| {
             fill_black_nv12(canvas, width, height)?;
             Ok(())
         })?;
         self.connection
             .flush()
-            .map_err(|error| format!("cannot flush cleared Wayland frame: {error}"))
+            .map_err(|error| format!("cannot flush cleared Wayland frame: {error}"))?;
+        Ok(committed)
     }
 
     pub(crate) fn pump(&mut self) -> Result<(), String> {
@@ -239,7 +241,7 @@ impl PresenterState {
         &mut self,
         _qh: &QueueHandle<Self>,
         draw: impl FnOnce(&mut [u8]) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let stride = i32::try_from(self.width).map_err(|_| "Wayland buffer stride overflowed")?;
         let width = i32::try_from(self.width).map_err(|_| "Wayland width is too large")?;
         let height = i32::try_from(self.height).map_err(|_| "Wayland height is too large")?;
@@ -259,9 +261,7 @@ impl PresenterState {
                 self.buffers.push(buffer);
                 self.buffers.len() - 1
             }
-            None => {
-                return Ok(());
-            }
+            None => return Ok(false),
         };
 
         let frame = &self.buffers[index];
@@ -276,7 +276,7 @@ impl PresenterState {
             .attach_to(self.window.wl_surface())
             .map_err(|error| format!("cannot attach Wayland frame buffer: {error}"))?;
         self.window.commit();
-        Ok(())
+        Ok(true)
     }
 }
 

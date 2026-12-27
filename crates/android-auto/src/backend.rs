@@ -2,7 +2,7 @@ use std::{fmt::Debug, sync::Arc, time::Duration};
 
 use crate::{
     ConfigurationDescriptor, EndpointDescriptor, InterfaceDescriptor, Result, TransferKind,
-    UsbDeviceSnapshot, UsbTopology,
+    UsbDeviceSnapshot, UsbTopology, aoap::validate_control_timeout,
 };
 
 pub trait UsbHandle: Debug + Send {
@@ -194,6 +194,7 @@ impl UsbHandle for RusbHandle {
         bytes: &mut [u8],
         timeout: Duration,
     ) -> std::result::Result<usize, rusb::Error> {
+        validate_control_timeout(timeout).map_err(|_| rusb::Error::InvalidParam)?;
         let request_type = rusb::request_type(
             rusb::Direction::In,
             rusb::RequestType::Vendor,
@@ -211,6 +212,7 @@ impl UsbHandle for RusbHandle {
         bytes: &[u8],
         timeout: Duration,
     ) -> std::result::Result<usize, rusb::Error> {
+        validate_control_timeout(timeout).map_err(|_| rusb::Error::InvalidParam)?;
         let request_type = rusb::request_type(
             rusb::Direction::Out,
             rusb::RequestType::Vendor,

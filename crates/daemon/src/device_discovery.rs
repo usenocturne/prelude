@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use prelude_android_auto::{AoapCandidate, CancellationToken, RusbBackend};
 use prelude_usb_carkit::{DeviceDiscovery, IphoneCandidate, LibUsbDiscovery};
@@ -8,6 +8,8 @@ use std::net::TcpStream;
 use prelude_wireless::bluez::RfcommConnection;
 
 use crate::{Error, Result, WirelessAndroidAutoPhone, WirelessCarPlayPhone, WirelessPhones};
+
+const REENUMERATION_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectionDevice {
@@ -50,7 +52,7 @@ impl ProjectionDevice {
 
 pub trait ProjectionDeviceDiscovery: std::fmt::Debug + Send {
     fn scan(&mut self) -> Result<Vec<ProjectionDevice>>;
-    fn choose_wireless(&mut self) {}
+    fn choose_wireless(&mut self, _released_usb: bool) {}
 }
 
 #[derive(Debug)]
@@ -73,15 +75,17 @@ pub struct CombinedDeviceDiscovery {
 #[derive(Debug, Default)]
 struct TransportPreference {
     wireless_chosen: bool,
+    returning_until: Option<Instant>,
 }
 
 impl TransportPreference {
-    fn choose_wireless(&mut self) {
+    fn choose_wireless(&mut self, released_usb: bool, now: Instant) {
         self.wireless_chosen = true;
+        self.returning_until = released_usb.then(|| now + REENUMERATION_GRACE);
     }
 
-    fn observe(&mut self, wired_present: bool) -> (bool, bool) {
-        if !wired_present {
+    fn observe(&mut self, wired_present: bool, now: Instant) -> (bool, bool) {
+        if !wired_present && self.returning_until.is_none_or(|until| now >= until) {
             self.wireless_chosen = false;
         }
         if self.wireless_chosen {
@@ -147,13 +151,16 @@ impl ProjectionDeviceDiscovery for CombinedDeviceDiscovery {
                 .map(ProjectionDevice::AndroidAuto),
             );
         }
-        let (show_wired, show_wireless) = self.preference.observe(!devices.is_empty());
+        let (show_wired, show_wireless) =
+            self.preference.observe(!devices.is_empty(), Instant::now());
         if !show_wired {
             devices.clear();
         }
         if let Some(wireless) = &self.wireless
             && show_wireless
         {
+            wireless.carplay.retire_closed();
+            wireless.android_auto.retire_closed();
             devices.extend(
                 wireless
                     .carplay
@@ -173,8 +180,9 @@ impl ProjectionDeviceDiscovery for CombinedDeviceDiscovery {
         Ok(devices)
     }
 
-    fn choose_wireless(&mut self) {
-        self.preference.choose_wireless();
+    fn choose_wireless(&mut self, released_usb: bool) {
+        self.preference
+            .choose_wireless(released_usb, Instant::now());
     }
 }
 
@@ -185,17 +193,40 @@ mod tests {
     #[test]
     fn a_wired_phone_hides_wireless_phones() {
         let mut preference = TransportPreference::default();
-        assert_eq!(preference.observe(false), (true, true));
-        assert_eq!(preference.observe(true), (true, false));
+        let now = Instant::now();
+        assert_eq!(preference.observe(false, now), (true, true));
+        assert_eq!(preference.observe(true, now), (true, false));
     }
 
     #[test]
     fn choosing_a_wireless_phone_hides_wired_phones_until_they_are_unplugged() {
         let mut preference = TransportPreference::default();
-        assert_eq!(preference.observe(true), (true, false));
-        preference.choose_wireless();
-        assert_eq!(preference.observe(true), (false, true));
-        assert_eq!(preference.observe(false), (true, true));
-        assert_eq!(preference.observe(true), (true, false));
+        let now = Instant::now();
+        assert_eq!(preference.observe(true, now), (true, false));
+        preference.choose_wireless(true, now);
+        assert_eq!(preference.observe(true, now), (false, true));
+        let unplugged = now + REENUMERATION_GRACE;
+        assert_eq!(preference.observe(false, unplugged), (true, true));
+        assert_eq!(preference.observe(true, unplugged), (true, false));
+    }
+
+    #[test]
+    fn a_released_usb_phone_may_return_within_the_grace_period_only() {
+        let now = Instant::now();
+        let mut returning = TransportPreference::default();
+        returning.choose_wireless(true, now);
+        assert_eq!(returning.observe(false, now), (false, true));
+        assert_eq!(returning.observe(true, now), (false, true));
+
+        let mut expired = TransportPreference::default();
+        expired.choose_wireless(true, now);
+        let later = now + REENUMERATION_GRACE;
+        assert_eq!(expired.observe(false, later), (true, true));
+        assert_eq!(expired.observe(true, later), (true, false));
+
+        let mut new_plug = TransportPreference::default();
+        new_plug.choose_wireless(false, now);
+        assert_eq!(new_plug.observe(false, now), (true, true));
+        assert_eq!(new_plug.observe(true, now), (true, false));
     }
 }

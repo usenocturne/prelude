@@ -358,6 +358,16 @@ struct TouchSlot {
     pending_up: Option<(i32, i32)>,
 }
 
+impl TouchSlot {
+    fn is_reportable(&self) -> bool {
+        let on_screen = |(x, y)| transform_rotate_270(x, y).is_some();
+        let needs_position =
+            self.pending_down || (self.tracking_id.is_some() && self.position_dirty);
+        self.pending_up.is_none_or(on_screen)
+            && (!needs_position || self.x.zip(self.y).is_some_and(on_screen))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LongPressState {
     key: GpioKey,
@@ -779,6 +789,9 @@ impl InputParser {
     }
 
     fn flush_touch_frame(&mut self, timestamp: MonotonicMicros) -> Vec<PlatformInputEvent> {
+        if !self.touch_slots.iter().all(TouchSlot::is_reportable) {
+            return self.release_role(DeviceRole::Touch, ResetReason::InvalidInput, timestamp);
+        }
         let mut events = Vec::new();
         for (contact_id, slot) in self.touch_slots.iter_mut().enumerate() {
             if let Some((x, y)) = slot.pending_up.take() {
@@ -1461,5 +1474,63 @@ mod tests {
             };
             prop_assert!((1..=127).contains(&steps));
         }
+    }
+
+    fn touch_phases(events: &[PlatformInputEvent]) -> Vec<(u8, TouchInputPhase)> {
+        events
+            .iter()
+            .filter_map(|event| match event.kind {
+                PlatformInputEventKind::Touch {
+                    contact_id, phase, ..
+                } => Some((contact_id, phase)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_incomplete_contact_never_commits_part_of_its_frame() {
+        let mut parser = InputParser::new(InputParserConfig::default()).expect("parser");
+        touch(&mut parser, ABS_MT_TRACKING_ID, 1, 1);
+        touch(&mut parser, ABS_MT_POSITION_X, 10, 1);
+        touch(&mut parser, ABS_MT_POSITION_Y, 20, 1);
+        touch(&mut parser, ABS_MT_SLOT, 1, 1);
+        touch(&mut parser, ABS_MT_TRACKING_ID, 2, 1);
+        assert!(touch_phases(&sync(&mut parser, 1)).is_empty());
+
+        touch(&mut parser, ABS_MT_SLOT, 0, 2);
+        touch(&mut parser, ABS_MT_TRACKING_ID, 3, 2);
+        touch(&mut parser, ABS_MT_POSITION_X, 10, 2);
+        touch(&mut parser, ABS_MT_POSITION_Y, 20, 2);
+        assert_eq!(
+            touch_phases(&sync(&mut parser, 2)),
+            [(0, TouchInputPhase::Down)],
+            "the frame after a rejected report is not discarded"
+        );
+
+        touch(&mut parser, ABS_MT_TRACKING_ID, -1, 3);
+        touch(&mut parser, ABS_MT_SLOT, 1, 3);
+        touch(&mut parser, ABS_MT_TRACKING_ID, 4, 3);
+        assert_eq!(
+            touch_phases(&sync(&mut parser, 3)),
+            [(0, TouchInputPhase::Up)]
+        );
+    }
+
+    #[test]
+    fn an_error_inside_a_frame_still_discards_the_rest_of_it() {
+        let mut parser = InputParser::new(InputParserConfig::default()).expect("parser");
+        parser
+            .process(raw(DeviceRole::Touch, EV_ABS, ABS_MT_SLOT, 99, 1))
+            .expect("invalid slot");
+        touch(&mut parser, ABS_MT_TRACKING_ID, 1, 1);
+        assert!(sync(&mut parser, 1).is_empty());
+        touch(&mut parser, ABS_MT_TRACKING_ID, 2, 2);
+        touch(&mut parser, ABS_MT_POSITION_X, 10, 2);
+        touch(&mut parser, ABS_MT_POSITION_Y, 20, 2);
+        assert_eq!(
+            touch_phases(&sync(&mut parser, 2)),
+            [(0, TouchInputPhase::Down)]
+        );
     }
 }

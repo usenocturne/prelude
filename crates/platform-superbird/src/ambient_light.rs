@@ -4,7 +4,7 @@ use std::{
     ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread::{self, JoinHandle, Thread},
@@ -202,6 +202,7 @@ pub struct AmbientLightControl {
     automatic_brightness: Arc<AtomicBool>,
     brightness_percent: Arc<AtomicU8>,
     automatic_night_mode: Arc<AtomicBool>,
+    pending_night_mode: Arc<Mutex<Option<(bool, Instant)>>>,
     state: AmbientLightState,
     worker: Arc<OnceLock<Thread>>,
 }
@@ -218,6 +219,7 @@ impl AmbientLightControl {
             automatic_night_mode: Arc::new(AtomicBool::new(
                 config.enabled && config.automatic_night_mode,
             )),
+            pending_night_mode: Arc::default(),
             state,
             worker: Arc::new(OnceLock::new()),
         }
@@ -253,10 +255,41 @@ impl AmbientLightControl {
     }
 
     pub fn set_automatic_night_mode(&self, enabled: bool) {
+        let mut pending = self.pending_night_mode();
         self.automatic_night_mode.store(enabled, Ordering::Release);
+        *pending = None;
         if !enabled {
             self.state.set_night_mode(false);
         }
+    }
+
+    fn pending_night_mode(&self) -> MutexGuard<'_, Option<(bool, Instant)>> {
+        self.pending_night_mode
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn update_night_mode(
+        &self,
+        median: Option<u32>,
+        now: Instant,
+        config: &AmbientLightConfig,
+    ) -> Option<bool> {
+        let mut pending = self.pending_night_mode();
+        let Some(median) = median.filter(|_| self.automatic_night_mode()) else {
+            *pending = None;
+            return None;
+        };
+        let night_mode = night_mode_transition(
+            self.state.night_mode(),
+            &mut pending,
+            ambient_darkness_percent(median),
+            now,
+            config,
+        )?;
+        *pending = None;
+        self.state.set_night_mode(night_mode);
+        Some(night_mode)
     }
 }
 
@@ -274,12 +307,11 @@ impl AmbientLightMonitor {
         let control = AmbientLightControl::new(&config, state.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let worker = if config.enabled {
-            let worker_state = state.clone();
             let worker_control = control.clone();
             let worker_stop = Arc::clone(&stop);
             let worker = thread::Builder::new()
                 .name("ct-ambient-light".to_owned())
-                .spawn(move || monitor_loop(config, worker_state, worker_control, worker_stop))
+                .spawn(move || monitor_loop(config, worker_control, worker_stop))
                 .map_err(AmbientLightError::Thread)?;
             let _ = control.worker.set(worker.thread().clone());
             Some(worker)
@@ -327,12 +359,7 @@ struct BacklightDevice {
     max_brightness: u32,
 }
 
-fn monitor_loop(
-    config: AmbientLightConfig,
-    state: AmbientLightState,
-    control: AmbientLightControl,
-    stop: Arc<AtomicBool>,
-) {
+fn monitor_loop(config: AmbientLightConfig, control: AmbientLightControl, stop: Arc<AtomicBool>) {
     let poll_interval =
         Duration::from_millis(config.poll_interval_ms).clamp(MIN_POLL_INTERVAL, MAX_POLL_INTERVAL);
     let mut sensor = None;
@@ -342,8 +369,6 @@ fn monitor_loop(
     let mut next_sample = Instant::now();
     let mut current_brightness = None;
     let mut ramp = BacklightRamp::default();
-    let mut last_night_mode = state.night_mode();
-    let mut pending_night_mode = None;
     let mut brightness_write_failed = false;
 
     while !stop.load(Ordering::Acquire) {
@@ -357,15 +382,15 @@ fn monitor_loop(
                     info!(path = %device.raw_path.display(), "using ambient-light sensor");
                 }
             }
+            let mut fresh = None;
             if let Some(device) = sensor.as_ref() {
                 if let Some(raw) = read_u32(&device.raw_path) {
                     samples.push_back(raw);
                     if samples.len() > config.median_window {
                         samples.pop_front();
                     }
-                    if let Some(median) = median_of_samples(&samples, config.median_window) {
-                        ambient = Some(median);
-                    }
+                    fresh = median_of_samples(&samples, config.median_window);
+                    ambient = fresh.or(ambient);
                 } else {
                     debug!(path = %device.raw_path.display(), "ambient-light read failed; rediscovering sensor");
                     sensor = None;
@@ -373,34 +398,8 @@ fn monitor_loop(
                 }
             }
 
-            if let Some(median) = ambient
-                && control.automatic_night_mode()
-            {
-                let darkness = ambient_darkness_percent(median);
-                let transition = night_mode_transition(
-                    last_night_mode,
-                    &mut pending_night_mode,
-                    darkness,
-                    now,
-                    &config,
-                );
-                if let Some(next_night_mode) = transition {
-                    pending_night_mode = None;
-                    last_night_mode = next_night_mode;
-                    state.set_night_mode(next_night_mode);
-                    info!(
-                        raw = median,
-                        darkness_percent = darkness,
-                        night_mode = next_night_mode,
-                        "ambient-light UI mode changed"
-                    );
-                }
-            } else if !control.automatic_night_mode() {
-                pending_night_mode = None;
-                if last_night_mode {
-                    last_night_mode = false;
-                    state.set_night_mode(false);
-                }
+            if let Some(night_mode) = control.update_night_mode(fresh, now, &config) {
+                info!(raw = fresh, night_mode, "ambient-light UI mode changed");
             }
         }
 
@@ -894,5 +893,65 @@ mod tests {
         assert_eq!(ramp.advance(16, 160, 16, 160), 19);
         assert_eq!(ramp.advance(19, 30, 16, 160), 20);
         assert_eq!(ramp.advance(20, 30, 16, 160), 21);
+    }
+
+    const DARK: u32 = 0;
+
+    fn dark_cabin() -> (AmbientLightConfig, AmbientLightState, AmbientLightControl) {
+        let config = AmbientLightConfig::default();
+        let state = AmbientLightState::default();
+        let control = AmbientLightControl::new(&config, state.clone());
+        (config, state, control)
+    }
+
+    #[test]
+    fn toggling_automatic_night_mode_between_polls_recovers_in_the_dark() {
+        let (config, state, control) = dark_cabin();
+        let delay = Duration::from_millis(config.night_mode_on_delay_ms);
+        let start = Instant::now();
+        assert_eq!(control.update_night_mode(Some(DARK), start, &config), None);
+        assert_eq!(
+            control.update_night_mode(Some(DARK), start + delay, &config),
+            Some(true)
+        );
+        control.set_automatic_night_mode(false);
+        control.set_automatic_night_mode(true);
+        assert!(!state.night_mode());
+
+        let again = start + delay * 2;
+        assert_eq!(control.update_night_mode(Some(DARK), again, &config), None);
+        control.set_automatic_night_mode(false);
+        control.set_automatic_night_mode(true);
+        assert_eq!(
+            control.update_night_mode(Some(DARK), again + delay, &config),
+            None
+        );
+        assert_eq!(
+            control.update_night_mode(Some(DARK), again + delay * 2, &config),
+            Some(true)
+        );
+        assert!(state.night_mode());
+    }
+
+    #[test]
+    fn sensor_loss_restarts_the_night_mode_delay() {
+        let (config, state, control) = dark_cabin();
+        let delay = Duration::from_millis(config.night_mode_on_delay_ms);
+        let start = Instant::now();
+        assert_eq!(control.update_night_mode(Some(DARK), start, &config), None);
+        assert_eq!(
+            control.update_night_mode(None, start + delay, &config),
+            None
+        );
+        let returned = start + delay * 2;
+        assert_eq!(
+            control.update_night_mode(Some(DARK), returned, &config),
+            None
+        );
+        assert!(!state.night_mode());
+        assert_eq!(
+            control.update_night_mode(Some(DARK), returned + delay, &config),
+            Some(true)
+        );
     }
 }

@@ -119,6 +119,13 @@ pub enum UsbRoleError {
     RecoveryPending,
     #[error("USB-device recovery was not armed before entering host mode")]
     RecoveryNotArmed,
+    #[error(
+        "scheduling the next-boot USB-host trial failed ({operation}) and it could not be withdrawn ({withdrawal}); the trial may still run on the next boot"
+    )]
+    HostTrialNotWithdrawn {
+        operation: String,
+        withdrawal: String,
+    },
 }
 
 const NEXT_BOOT_HOST_TRIAL_VERSION: u8 = 1;
@@ -371,8 +378,17 @@ impl<R: RoleCommand> UsbRoleManager<R> {
         Ok(UsbRoleTransaction {
             manager: self,
             _lock: OperationLock::acquire(&self.paths.operation_lock)?,
-            host_prepared: Cell::new(false),
+            prepared: Cell::new(None),
+            recovery_begun: Cell::new(false),
         })
+    }
+
+    pub fn recovery_armed(&self) -> bool {
+        recovery_marker(&self.paths.recovery_required) == RecoveryMarker::Armed
+    }
+
+    pub fn automatic_revert_pending(&self) -> Result<bool, UsbRoleError> {
+        self.command.revert_scheduled()
     }
 
     fn require_role(&self, expected: UsbRole) -> Result<(), UsbRoleError> {
@@ -417,7 +433,7 @@ impl<R: RoleCommand> UsbRoleManager<R> {
     }
 
     fn rollback_after<T>(&self, operation: UsbRoleError) -> Result<T, UsbRoleError> {
-        let marker_error = create_state(&self.paths.recovery_required, b"required\n").err();
+        let marker_error = create_state(&self.paths.recovery_required, RECOVERY_REQUIRED).err();
         let rollback = self
             .command
             .run(&["to-device".to_owned()])
@@ -439,11 +455,18 @@ impl<R: RoleCommand> UsbRoleManager<R> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Preparation {
+    Boot,
+    Trial(Duration),
+}
+
 #[derive(Debug)]
 pub struct UsbRoleTransaction<'a, R> {
     manager: &'a UsbRoleManager<R>,
     _lock: OperationLock,
-    host_prepared: Cell<bool>,
+    prepared: Cell<Option<Preparation>>,
+    recovery_begun: Cell<bool>,
 }
 
 impl<R: RoleCommand> UsbRoleTransaction<'_, R> {
@@ -463,11 +486,19 @@ impl<R: RoleCommand> UsbRoleTransaction<'_, R> {
             return Err(UsbRoleError::HostTrialActive);
         }
         self.arm_device_recovery()?;
-        self.host_prepared.set(true);
+        self.prepared.set(Some(Preparation::Trial(timeout)));
         Ok(())
     }
 
     pub fn schedule_host_trial_next_boot(&self, timeout: Duration) -> Result<(), UsbRoleError> {
+        self.schedule_host_trial(timeout, sync_directory)
+    }
+
+    fn schedule_host_trial(
+        &self,
+        timeout: Duration,
+        sync: impl Fn(&Path) -> io::Result<()>,
+    ) -> Result<(), UsbRoleError> {
         validate_trial_timeout(timeout)?;
         if self.manager.persistent_host_confirmed() {
             return Err(UsbRoleError::HostAlreadyConfirmed);
@@ -482,10 +513,31 @@ impl<R: RoleCommand> UsbRoleTransaction<'_, R> {
         if self.automatic_revert_pending()? {
             return Err(UsbRoleError::HostTrialActive);
         }
-        create_state(
-            &self.manager.paths.next_boot_host_trial,
-            &encode_next_boot_host_trial(timeout),
-        )
+        let marker = &self.manager.paths.next_boot_host_trial;
+        let Err(operation) =
+            create_state_with(marker, &encode_next_boot_host_trial(timeout), &sync)
+        else {
+            return Ok(());
+        };
+        if matches!(self.manager.next_boot_host_trial_present(), Ok(false)) {
+            return Err(operation);
+        }
+        let withdrawal = remove_if_exists(marker).and_then(|()| {
+            marker
+                .parent()
+                .map_or(Ok(()), &sync)
+                .map_err(|source| UsbRoleError::Io {
+                    path: marker.clone(),
+                    source,
+                })
+        });
+        Err(match withdrawal {
+            Ok(()) => operation,
+            Err(withdrawal) => UsbRoleError::HostTrialNotWithdrawn {
+                operation: operation.to_string(),
+                withdrawal: withdrawal.to_string(),
+            },
+        })
     }
 
     pub fn consume_host_trial_next_boot(&self) -> Result<Option<Duration>, UsbRoleError> {
@@ -501,15 +553,16 @@ impl<R: RoleCommand> UsbRoleTransaction<'_, R> {
         })();
         match result {
             Ok(outcome) => Ok(outcome),
-            Err(error) => self.manager.rollback_after(error),
+            Err(error) => {
+                self.prepared.set(None);
+                self.manager.rollback_after(error)
+            }
         }
     }
 
     pub fn host_trial(&self, timeout: Duration) -> Result<(), UsbRoleError> {
         validate_trial_timeout(timeout)?;
-        if !self.host_prepared.get() || !self.recovery_required() {
-            return Err(UsbRoleError::RecoveryNotArmed);
-        }
+        self.take_preparation(Preparation::Trial(timeout))?;
         remove_if_exists(&self.manager.paths.persistent_host)?;
         let arguments = vec![
             "to-host".to_owned(),
@@ -554,7 +607,7 @@ impl<R: RoleCommand> UsbRoleTransaction<'_, R> {
             return Ok(HostBootOutcome::NotConfirmed);
         }
         self.arm_device_recovery()?;
-        self.host_prepared.set(true);
+        self.prepared.set(Some(Preparation::Boot));
         Ok(HostBootOutcome::Activated)
     }
 
@@ -572,14 +625,20 @@ impl<R: RoleCommand> UsbRoleTransaction<'_, R> {
         }
         self.manager.require_role(UsbRole::Device)?;
         self.arm_device_recovery()?;
-        self.host_prepared.set(true);
+        self.prepared.set(Some(Preparation::Boot));
         Ok(HostBootOutcome::Activated)
     }
 
-    pub fn host_boot(&self) -> Result<(), UsbRoleError> {
-        if !self.host_prepared.get() || !self.recovery_required() {
-            return Err(UsbRoleError::RecoveryNotArmed);
+    fn take_preparation(&self, expected: Preparation) -> Result<(), UsbRoleError> {
+        if self.prepared.take() == Some(expected) && self.manager.recovery_armed() {
+            Ok(())
+        } else {
+            Err(UsbRoleError::RecoveryNotArmed)
         }
+    }
+
+    pub fn host_boot(&self) -> Result<(), UsbRoleError> {
+        self.take_preparation(Preparation::Boot)?;
         if let Err(error) = self
             .manager
             .command
@@ -601,6 +660,19 @@ impl<R: RoleCommand> UsbRoleTransaction<'_, R> {
             return Err(UsbRoleError::NextBootHostTrialPending);
         }
         self.manager.require_role(UsbRole::Host)?;
+        match recovery_marker(&self.manager.paths.recovery_required) {
+            RecoveryMarker::Armed => {}
+            RecoveryMarker::Missing
+                if self.manager.persistent_host_confirmed()
+                    && !self.automatic_revert_pending()? =>
+            {
+                return Ok(());
+            }
+            RecoveryMarker::Missing | RecoveryMarker::Damaged => {
+                return Err(UsbRoleError::RecoveryNotArmed);
+            }
+        }
+        self.recovery_begun.set(true);
         match self.manager.command.revert_scheduled() {
             Ok(true) => {}
             Ok(false) => {
@@ -635,11 +707,13 @@ impl<R: RoleCommand> UsbRoleTransaction<'_, R> {
     }
 
     pub fn arm_device_recovery(&self) -> Result<(), UsbRoleError> {
-        create_state(&self.manager.paths.recovery_required, b"required\n")
+        self.recovery_begun.set(true);
+        create_state(&self.manager.paths.recovery_required, RECOVERY_REQUIRED)
     }
 
     pub fn device_mode(&self) -> Result<(), UsbRoleError> {
-        create_state(&self.manager.paths.recovery_required, b"required\n")?;
+        self.prepared.set(None);
+        create_state(&self.manager.paths.recovery_required, RECOVERY_REQUIRED)?;
         remove_if_exists(&self.manager.paths.upstream_boot_role)?;
         self.manager.command.run(&["to-device".to_owned()])?;
         self.manager
@@ -660,11 +734,15 @@ impl<R: RoleCommand> UsbRoleTransaction<'_, R> {
     }
 
     pub fn recovery_required(&self) -> bool {
-        state_is(&self.manager.paths.recovery_required, b"required\n")
+        recovery_marker(&self.manager.paths.recovery_required) != RecoveryMarker::Missing
+    }
+
+    pub fn recovery_begun(&self) -> bool {
+        self.recovery_begun.get()
     }
 
     pub fn automatic_revert_pending(&self) -> Result<bool, UsbRoleError> {
-        self.manager.command.revert_scheduled()
+        self.manager.automatic_revert_pending()
     }
 }
 
@@ -729,7 +807,19 @@ fn read_to_string(path: &Path) -> Result<String, UsbRoleError> {
     })
 }
 
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    fs::File::open(directory)?.sync_all()
+}
+
 fn create_state(path: &Path, contents: &[u8]) -> Result<(), UsbRoleError> {
+    create_state_with(path, contents, sync_directory)
+}
+
+fn create_state_with(
+    path: &Path,
+    contents: &[u8],
+    sync: impl Fn(&Path) -> io::Result<()>,
+) -> Result<(), UsbRoleError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|source| UsbRoleError::Io {
             path: parent.to_path_buf(),
@@ -751,7 +841,7 @@ fn create_state(path: &Path, contents: &[u8]) -> Result<(), UsbRoleError> {
         file.sync_all()?;
         fs::rename(&temporary, path)?;
         if let Some(parent) = path.parent() {
-            fs::File::open(parent)?.sync_all()?;
+            sync(parent)?;
         }
         Ok::<(), io::Error>(())
     })();
@@ -765,8 +855,27 @@ fn create_state(path: &Path, contents: &[u8]) -> Result<(), UsbRoleError> {
     Ok(())
 }
 
-fn state_is(path: &Path, expected: &[u8]) -> bool {
-    matches!(fs::read(path), Ok(contents) if contents == expected)
+const RECOVERY_REQUIRED: &[u8] = b"required\n";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryMarker {
+    Missing,
+    Armed,
+    Damaged,
+}
+
+fn recovery_marker(path: &Path) -> RecoveryMarker {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => RecoveryMarker::Missing,
+        Ok(metadata)
+            if metadata.file_type().is_file()
+                && metadata.len() == RECOVERY_REQUIRED.len() as u64
+                && fs::read(path).is_ok_and(|contents| contents == RECOVERY_REQUIRED) =>
+        {
+            RecoveryMarker::Armed
+        }
+        Ok(_) | Err(_) => RecoveryMarker::Damaged,
+    }
 }
 
 fn take_next_boot_host_trial(path: &Path) -> Result<Option<Vec<u8>>, UsbRoleError> {
@@ -1405,6 +1514,7 @@ mod tests {
     #[test]
     fn confirm_requires_live_trial_and_cancelled_timer() {
         let (_directory, paths) = fixture("host\n");
+        create_state(&paths.recovery_required, RECOVERY_REQUIRED).expect("armed recovery");
         let marker = paths.persistent_host.clone();
         let mut command = FakeCommand::new(paths.usb_role.clone());
         command.revert_scheduled.set(true);
@@ -1422,6 +1532,7 @@ mod tests {
     #[test]
     fn confirmation_marker_failure_rolls_back_to_device() {
         let (_directory, paths) = fixture("host\n");
+        create_state(&paths.recovery_required, RECOVERY_REQUIRED).expect("armed recovery");
         fs::create_dir_all(&paths.persistent_host).expect("blocking marker directory");
         let command = FakeCommand::new(paths.usb_role.clone());
         command.revert_scheduled.set(true);
@@ -1446,5 +1557,160 @@ mod tests {
             HostBootOutcome::NotConfirmed
         );
         assert_eq!(manager.current().expect("role"), UsbRole::Device);
+    }
+
+    #[test]
+    fn a_damaged_recovery_marker_still_requires_recovery() {
+        type Damage = fn(&Path);
+        let damages: [Damage; 4] = [
+            |path| fs::write(path, b"").expect("empty marker"),
+            |path| fs::write(path, b"requir").expect("truncated marker"),
+            |path| fs::create_dir(path).expect("unreadable marker"),
+            |path| std::os::unix::fs::symlink("/dev/null", path).expect("symlink marker"),
+        ];
+        for damage in damages {
+            let (_directory, paths) = fixture("host\n");
+            fs::create_dir_all(&paths.state_dir).expect("state directory");
+            damage(&paths.recovery_required);
+            let command = FakeCommand::new(paths.usb_role.clone());
+            let manager = UsbRoleManager::new(paths, command);
+            let transaction = manager.begin_transaction().expect("transaction");
+            assert!(transaction.recovery_required());
+            assert!(!manager.recovery_armed());
+            assert!(!matches!(
+                transaction.prepare_automatic_host_boot(),
+                Ok(HostBootOutcome::Activated)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_truncated_marker_blocks_confirmation_without_cancelling_the_revert() {
+        let (_directory, paths) = fixture("device\n");
+        let recovery = paths.recovery_required.clone();
+        let manager = UsbRoleManager::new(paths.clone(), FakeCommand::new(paths.usb_role));
+        manager
+            .host_trial(Duration::from_secs(300))
+            .expect("timed trial");
+        fs::write(&recovery, b"requ").expect("truncate");
+        let calls = manager.command.calls.borrow().len();
+        assert!(matches!(
+            manager.confirm_host(),
+            Err(UsbRoleError::RecoveryNotArmed)
+        ));
+        assert_eq!(manager.command.calls.borrow().len(), calls);
+        assert!(manager.command.revert_scheduled.get());
+        assert_eq!(manager.current().expect("role"), UsbRole::Host);
+    }
+
+    #[test]
+    fn repeating_a_confirmation_preserves_the_stable_host() {
+        let (_directory, paths) = fixture("device\n");
+        let recovery = paths.recovery_required.clone();
+        let manager = UsbRoleManager::new(paths.clone(), FakeCommand::new(paths.usb_role));
+        manager
+            .host_trial(Duration::from_secs(300))
+            .expect("timed trial");
+        manager.confirm_host().expect("confirmation");
+        assert!(!recovery.exists());
+        let calls = manager.command.calls.borrow().len();
+        let transaction = manager.begin_transaction().expect("transaction");
+        transaction.confirm_host().expect("repeat confirmation");
+        assert!(!transaction.recovery_begun());
+        assert_eq!(manager.command.calls.borrow().len(), calls);
+        assert!(manager.persistent_host_confirmed());
+        assert_eq!(manager.current().expect("role"), UsbRole::Host);
+    }
+
+    #[test]
+    fn an_interrupted_trial_without_its_timer_rolls_back() {
+        let (_directory, paths) = fixture("host\n");
+        create_state(&paths.recovery_required, RECOVERY_REQUIRED).expect("armed recovery");
+        let manager = UsbRoleManager::new(paths.clone(), FakeCommand::new(paths.usb_role));
+        assert!(matches!(
+            manager.confirm_host(),
+            Err(UsbRoleError::RevertNotScheduled)
+        ));
+        assert_eq!(manager.current().expect("role"), UsbRole::Device);
+    }
+
+    #[test]
+    fn host_preparation_is_single_use_and_bound_to_its_mode() {
+        let trial = Duration::from_secs(300);
+        let other = Duration::from_secs(60);
+        type Use = fn(&UsbRoleTransaction<'_, FakeCommand>, Duration) -> Result<(), UsbRoleError>;
+        let uses: [(Use, Duration); 3] = [
+            (|transaction, _| transaction.host_boot(), trial),
+            (
+                |transaction, timeout| transaction.host_trial(timeout),
+                other,
+            ),
+            (
+                |transaction, timeout| {
+                    transaction.device_mode()?;
+                    transaction.host_trial(timeout)
+                },
+                trial,
+            ),
+        ];
+        for (attempt, timeout) in uses {
+            let (_directory, paths) = fixture("device\n");
+            let manager = UsbRoleManager::new(paths.clone(), FakeCommand::new(paths.usb_role));
+            let transaction = manager.begin_transaction().expect("transaction");
+            transaction.prepare_host_trial(trial).expect("prepare");
+            assert!(matches!(
+                attempt(&transaction, timeout),
+                Err(UsbRoleError::RecoveryNotArmed)
+            ));
+            assert_eq!(manager.current().expect("role"), UsbRole::Device);
+        }
+
+        let (_directory, paths) = fixture("device\n");
+        let manager = UsbRoleManager::new(paths.clone(), FakeCommand::new(paths.usb_role));
+        let transaction = manager.begin_transaction().expect("transaction");
+        transaction.prepare_host_trial(trial).expect("prepare");
+        transaction.host_trial(trial).expect("first use");
+        assert!(matches!(
+            transaction.host_trial(trial),
+            Err(UsbRoleError::RecoveryNotArmed)
+        ));
+    }
+
+    #[test]
+    fn an_unsynced_schedule_is_withdrawn_or_reported() {
+        let failed = || io::Error::other("sync failed");
+        for withdrawal_fails in [false, true] {
+            let (_directory, paths) = fixture("device\n");
+            let manager = UsbRoleManager::new(paths.clone(), FakeCommand::new(paths.usb_role));
+            let transaction = manager.begin_transaction().expect("transaction");
+            let syncs = Cell::new(0);
+            let error = transaction
+                .schedule_host_trial(Duration::from_secs(300), |_| {
+                    syncs.set(syncs.get() + 1);
+                    if syncs.get() == 1 || withdrawal_fails {
+                        Err(failed())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .expect_err("unsynced schedule");
+            assert_eq!(
+                matches!(error, UsbRoleError::HostTrialNotWithdrawn { .. }),
+                withdrawal_fails
+            );
+            assert!(!paths.next_boot_host_trial.exists());
+        }
+    }
+
+    #[test]
+    fn refused_trials_do_not_begin_recovery() {
+        let trial = Duration::from_secs(300);
+        let (_directory, paths) = fixture("host\n");
+        create_state(&paths.persistent_host, b"confirmed\n").expect("confirmation");
+        let manager = UsbRoleManager::new(paths.clone(), FakeCommand::new(paths.usb_role));
+        let transaction = manager.begin_transaction().expect("transaction");
+        assert!(transaction.prepare_host_trial(trial).is_err());
+        assert!(!transaction.recovery_begun());
+        assert!(!paths.recovery_required.exists());
     }
 }

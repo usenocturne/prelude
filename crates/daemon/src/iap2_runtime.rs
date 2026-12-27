@@ -2,15 +2,18 @@ use std::{
     fmt,
     io::{self, Read, Write},
     net::{IpAddr, Ipv6Addr},
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use prelude_iap2::{
     AuthProvider, CarkitIo, SessionError, WiredCarPlayStartRequest, WiredCarkitSession,
     csm::identification::IdentificationInformation,
 };
-use prelude_usb_carkit::{CarkitByteStream, Error as CarrierError};
+use prelude_usb_carkit::{CancellationToken, CarkitByteStream, Error as CarrierError};
 use thiserror::Error;
 
 use crate::Iap2Config;
@@ -210,6 +213,105 @@ impl CarrierStream for CarkitByteStream {
     }
 }
 
+const CANCELLATION_POLL: Duration = Duration::from_millis(250);
+
+fn cancelled_io() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "the CarPlay session was cancelled",
+    )
+}
+
+fn read_until_cancelled(
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+    mut read: impl FnMut(Duration) -> io::Result<usize>,
+) -> io::Result<usize> {
+    let started = Instant::now();
+    let mut remaining = timeout;
+    loop {
+        if cancelled() {
+            return Err(cancelled_io());
+        }
+        match read(remaining.min(CANCELLATION_POLL)) {
+            Err(error)
+                if remaining > CANCELLATION_POLL
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+            {
+                remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct CancellableIo<S> {
+    stream: S,
+    cancelled: Arc<AtomicBool>,
+    read_timeout: Option<Duration>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl<S: CarkitIo> CancellableIo<S> {
+    pub(crate) fn new(stream: S, cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            stream,
+            cancelled,
+            read_timeout: None,
+        }
+    }
+}
+
+impl<S: CarkitIo> Read for CancellableIo<S> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let Self {
+            stream,
+            cancelled,
+            read_timeout,
+        } = self;
+        read_until_cancelled(
+            read_timeout.unwrap_or(Duration::MAX),
+            || cancelled.load(Ordering::Relaxed),
+            |timeout| {
+                stream.set_read_timeout(Some(timeout))?;
+                stream.read(output)
+            },
+        )
+    }
+}
+
+impl<S: CarkitIo> Write for CancellableIo<S> {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(cancelled_io());
+        }
+        self.stream.write(input)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+impl<S: CarkitIo> CarkitIo for CancellableIo<S> {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.read_timeout = timeout;
+        Ok(())
+    }
+
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.set_write_timeout(timeout)
+    }
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct SharedStream<S>(Arc<Mutex<Option<S>>>);
 
@@ -222,6 +324,8 @@ impl<S> Clone for SharedStream<S> {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct CarkitStreamAdapter<S: CarrierStream> {
     shared: SharedStream<S>,
+    cancellation: CancellationToken,
+    read_timeout: Option<Duration>,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -240,9 +344,11 @@ impl<S: CarrierStream> fmt::Debug for CarkitStreamAdapter<S> {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl<S: CarrierStream> CarkitStreamAdapter<S> {
-    pub(crate) fn new(stream: S) -> Self {
+    pub(crate) fn new(stream: S, cancellation: CancellationToken) -> Self {
         Self {
             shared: SharedStream(Arc::new(Mutex::new(Some(stream)))),
+            cancellation,
+            read_timeout: None,
         }
     }
 
@@ -306,9 +412,28 @@ fn take_stream<S>(shared: &SharedStream<S>) -> io::Result<S> {
         })
 }
 
+fn update_read_deadline<S: CarrierStream>(stream: &mut S, timeout: Duration) -> io::Result<()> {
+    stream
+        .update_read_timeout(timeout)
+        .map_err(|_| io::Error::other("failed to update carkit read deadline"))
+}
+
 impl<S: CarrierStream> Read for CarkitStreamAdapter<S> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        self.with_stream_mut(|stream| stream.read(output))?
+        let Some(timeout) = self.read_timeout else {
+            return self.with_stream_mut(|stream| stream.read(output))?;
+        };
+        let cancellation = self.cancellation.clone();
+        read_until_cancelled(
+            timeout,
+            || cancellation.is_cancelled(),
+            |timeout| {
+                self.with_stream_mut(|stream| {
+                    update_read_deadline(stream, timeout)?;
+                    stream.read(output)
+                })?
+            },
+        )
     }
 }
 
@@ -324,10 +449,9 @@ impl<S: CarrierStream> Write for CarkitStreamAdapter<S> {
 
 impl<S: CarrierStream> CarkitIo for CarkitStreamAdapter<S> {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.read_timeout = timeout;
         self.with_stream_mut(|stream| match timeout {
-            Some(timeout) => stream
-                .update_read_timeout(timeout)
-                .map_err(|_| io::Error::other("failed to update carkit read deadline")),
+            Some(timeout) => update_read_deadline(stream, timeout),
             None => {
                 stream.restore_read_timeout();
                 Ok(())
@@ -382,22 +506,25 @@ where
     S: CarrierStream,
     P: AuthProvider,
 {
-    let result = (|| {
-        observer(DriverStage::Setup);
+    let mut stage = DriverStage::Setup;
+    let mut result = (|| {
+        observer(stage);
         if cancelled() {
-            return Err(DriverError::Cancelled(DriverStage::Setup));
+            return Err(DriverError::Cancelled(stage));
         }
         session.run_setup()?;
-        observer(DriverStage::Availability);
+        stage = DriverStage::Availability;
+        observer(stage);
         if cancelled() {
-            return Err(DriverError::Cancelled(DriverStage::Availability));
+            return Err(DriverError::Cancelled(stage));
         }
         session.wait_for_wired_carplay()?;
         match start_plan {
             SessionStartPlan::Ready(request) => {
-                observer(DriverStage::Start);
+                stage = DriverStage::Start;
+                observer(stage);
                 if cancelled() {
-                    return Err(DriverError::Cancelled(DriverStage::Start));
+                    return Err(DriverError::Cancelled(stage));
                 }
                 session.start_wired_carplay(request)?;
                 Ok(StartDisposition::Sent)
@@ -405,6 +532,9 @@ where
             SessionStartPlan::NotReady(gate) => Ok(StartDisposition::NotReady(*gate)),
         }
     })();
+    if matches!(result, Err(DriverError::Session(_))) && cancelled() {
+        result = Err(DriverError::Cancelled(stage));
+    }
     let reset = session.stream_mut().reset_timeouts();
     match (result, reset) {
         (Err(error), _) => Err(error),
@@ -717,7 +847,7 @@ mod tests {
     #[test]
     fn adapter_maps_some_and_none_to_concrete_deadline_hooks() {
         let (carrier, state) = FakeCarrier::new([]);
-        let mut adapter = CarkitStreamAdapter::new(carrier);
+        let mut adapter = CarkitStreamAdapter::new(carrier, CancellationToken::default());
         CarkitIo::set_read_timeout(&mut adapter, Some(Duration::from_millis(7)))
             .expect("read deadline");
         CarkitIo::set_write_timeout(&mut adapter, Some(Duration::from_millis(9)))
@@ -739,7 +869,7 @@ mod tests {
     fn scripted_session_runs_link_auth_ident_availability_and_start() {
         let (carrier, state) =
             FakeCarrier::new([ReadStep::Data(successful_input(7).into_iter().collect())]);
-        let adapter = CarkitStreamAdapter::new(carrier);
+        let adapter = CarkitStreamAdapter::new(carrier, CancellationToken::default());
         let mut session = WiredCarkitSession::new_with_timeouts(
             adapter,
             FakeProvider,
@@ -764,7 +894,7 @@ mod tests {
             ReadStep::Timeout,
             ReadStep::Data(successful_input(7).into_iter().collect()),
         ]);
-        let adapter = CarkitStreamAdapter::new(carrier);
+        let adapter = CarkitStreamAdapter::new(carrier, CancellationToken::default());
         let mut session = WiredCarkitSession::new_with_timeouts(
             adapter,
             FakeProvider,
@@ -790,7 +920,7 @@ mod tests {
         let (carrier, state) = FakeCarrier::new([ReadStep::Data(
             vec![0xff, 0x5a, 0, 1, 0].into_iter().collect(),
         )]);
-        let adapter = CarkitStreamAdapter::new(carrier);
+        let adapter = CarkitStreamAdapter::new(carrier, CancellationToken::default());
         let mut session = WiredCarkitSession::new_with_timeouts(
             adapter,
             FakeProvider,
@@ -811,7 +941,7 @@ mod tests {
     fn absent_live_ncm_inputs_stop_after_availability_without_start() {
         let (carrier, _state) =
             FakeCarrier::new([ReadStep::Data(successful_input(7).into_iter().collect())]);
-        let adapter = CarkitStreamAdapter::new(carrier);
+        let adapter = CarkitStreamAdapter::new(carrier, CancellationToken::default());
         let mut session = WiredCarkitSession::new_with_timeouts(
             adapter,
             FakeProvider,
@@ -833,7 +963,7 @@ mod tests {
     #[test]
     fn recovery_handle_retains_stream_after_adapter_is_consumed_and_dropped() {
         let (carrier, _state) = FakeCarrier::new([]);
-        let adapter = CarkitStreamAdapter::new(carrier);
+        let adapter = CarkitStreamAdapter::new(carrier, CancellationToken::default());
         let recovery = adapter.recovery_handle();
         drop(adapter);
         assert!(recovery.take().expect("recover stream").alive);
@@ -842,7 +972,7 @@ mod tests {
     #[test]
     fn cancelled_worker_stage_resets_and_recovers_stream_for_disconnect() {
         let (carrier, state) = FakeCarrier::new([]);
-        let adapter = CarkitStreamAdapter::new(carrier);
+        let adapter = CarkitStreamAdapter::new(carrier, CancellationToken::default());
         let mut session = WiredCarkitSession::new_with_timeouts(
             adapter,
             FakeProvider,
@@ -860,5 +990,158 @@ mod tests {
         let state = state.lock().expect("state");
         assert_eq!(state.read_timeouts.last(), Some(&None));
         assert_eq!(state.write_timeouts.last(), Some(&None));
+    }
+
+    #[derive(Debug)]
+    struct SilentCarrier {
+        negotiation: Option<Vec<u8>>,
+        negotiation_delay: Duration,
+        read_timeout: Duration,
+        reads: Arc<Mutex<Vec<Option<Duration>>>>,
+    }
+
+    impl Read for SilentCarrier {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            if let Some(bytes) = self.negotiation.take() {
+                thread::sleep(self.negotiation_delay);
+                output[..bytes.len()].copy_from_slice(&bytes);
+                return Ok(bytes.len());
+            }
+            thread::sleep(self.read_timeout);
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    impl Write for SilentCarrier {
+        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+            Ok(input.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CarrierStream for SilentCarrier {
+        fn update_read_timeout(&mut self, timeout: Duration) -> Result<(), CarrierError> {
+            self.read_timeout = timeout;
+            self.reads.lock().expect("reads").push(Some(timeout));
+            Ok(())
+        }
+
+        fn update_write_timeout(&mut self, _timeout: Duration) -> Result<(), CarrierError> {
+            Ok(())
+        }
+
+        fn restore_read_timeout(&mut self) {
+            self.reads.lock().expect("reads").push(None);
+        }
+
+        fn restore_write_timeout(&mut self) {}
+
+        fn is_carrier_alive(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_stalled_setup_is_cancelled_promptly_and_the_stream_is_recovered() {
+        let reads = Arc::default();
+        let cancellation = CancellationToken::default();
+        let adapter = CarkitStreamAdapter::new(
+            SilentCarrier {
+                negotiation: Some(peer_synchronization(7)),
+                negotiation_delay: Duration::from_millis(50),
+                read_timeout: Duration::ZERO,
+                reads: Arc::clone(&reads),
+            },
+            cancellation.clone(),
+        );
+        let mut session =
+            WiredCarkitSession::new(adapter, FakeProvider, identification()).expect("session");
+        let worker_cancellation = cancellation.clone();
+        let worker = thread::spawn(move || {
+            let result = drive_session_with_observer(
+                &mut session,
+                &start_plan(),
+                |_| {},
+                || worker_cancellation.is_cancelled(),
+            );
+            (result, recover_session_stream(session))
+        });
+        thread::sleep(Duration::from_millis(100));
+        let cancelled_at = Instant::now();
+        cancellation.cancel();
+        let (result, stream) = worker.join().expect("worker");
+        assert!(cancelled_at.elapsed() < Duration::from_secs(5));
+        assert!(matches!(
+            result,
+            Err(DriverError::Cancelled(DriverStage::Setup))
+        ));
+        assert!(stream.is_ok());
+        assert_eq!(reads.lock().expect("reads").last(), Some(&None));
+    }
+
+    #[derive(Debug, Default)]
+    struct IdleIo {
+        read_timeouts: Vec<Duration>,
+        written: usize,
+    }
+
+    impl Read for IdleIo {
+        fn read(&mut self, _output: &mut [u8]) -> io::Result<usize> {
+            thread::sleep(self.read_timeouts.last().copied().unwrap_or_default());
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    impl Write for IdleIo {
+        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+            self.written += input.len();
+            Ok(input.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CarkitIo for IdleIo {
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            self.read_timeouts.extend(timeout);
+            Ok(())
+        }
+
+        fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cancellable_io_keeps_the_session_timeout_and_refuses_cancelled_transfers() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut stream = CancellableIo::new(IdleIo::default(), Arc::clone(&cancelled));
+        let timeout = CANCELLATION_POLL + Duration::from_millis(50);
+        stream.set_read_timeout(Some(timeout)).expect("timeout");
+        let started = Instant::now();
+        let error = stream.read(&mut [0]).expect_err("idle");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(started.elapsed() >= timeout);
+        assert!(
+            stream
+                .stream
+                .read_timeouts
+                .iter()
+                .all(|timeout| *timeout <= CANCELLATION_POLL)
+        );
+
+        cancelled.store(true, Ordering::Relaxed);
+        for error in [
+            stream.read(&mut [0]).expect_err("cancelled read"),
+            stream.write(&[0]).expect_err("cancelled write"),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        }
+        assert_eq!(stream.stream.written, 0);
     }
 }

@@ -5,8 +5,8 @@ use std::{
     io::{self, Read},
     net::{SocketAddr, SocketAddrV6, TcpListener, UdpSocket},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -20,7 +20,7 @@ use prelude_media::{
     Error as MediaError, LinuxAudioBackend, LinuxAudioBackendConfig, LinuxDisplayHandle,
     LinuxMicrophoneBackend, LinuxMicrophoneBackendConfig, LinuxVideoBackend,
     LinuxVideoBackendConfig, MicrophoneBackendEvent, MicrophoneCodec, MicrophoneConfig,
-    MicrophoneInputRoute, MicrophonePacketizer, NtpTimestamp, PcmInput, ScreenWireDecoder,
+    MicrophoneInputRoute, MicrophonePacketizer, NtpTimestamp, PcmRoute, ScreenWireDecoder,
     ScreenWireEvent, ScreenWireLimits, TimingCodec, TimingEvent, UsbDacMatcher, VideoBackendEvent,
     VideoSynchronizationTelemetry, VideoSynchronizationTelemetrySnapshot,
 };
@@ -46,7 +46,6 @@ const COMMAND_CAPACITY: usize = 32;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const VIDEO_DIAGNOSTIC_INTERVAL: Duration = Duration::from_secs(10);
 const SCREEN_RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
-const SCREEN_RELEASE_POLL: Duration = Duration::from_millis(10);
 const MAXIMUM_UDP_PACKET_BYTES: usize = 64 * 1024;
 const MAXIMUM_AUDIO_CONTROL_BYTES: usize = 2 * 1024;
 const MAXIMUM_AUDIO_PREROLL_BYTES: usize = 512 * 1024;
@@ -211,7 +210,7 @@ enum MediaCommand {
         input_key: Option<Zeroizing<[u8; 32]>>,
         reply: SyncSender<Result<(), String>>,
     },
-    Record(SyncSender<Result<bool, String>>),
+    Record(SyncSender<Result<(), String>>),
     Duck {
         active: bool,
         main_linear_gain: Option<f64>,
@@ -222,20 +221,76 @@ enum MediaCommand {
     TestTone(SyncSender<Result<(), String>>),
     Flush(FlushPoint, SyncSender<Result<(), String>>),
     Teardown(Vec<StreamKey>, SyncSender<Result<(), String>>),
-    BeginVideoPlayback(SyncSender<Result<VideoOutputs, String>>),
+    BeginVideoPlayback {
+        expires_at: Instant,
+        reply: SyncSender<Result<VideoOutputs, String>>,
+    },
     EndVideoPlayback(SyncSender<Result<(), String>>),
 }
 
 #[derive(Debug)]
 pub(crate) struct VideoOutputs {
     pub(crate) display: LinuxDisplayHandle,
-    pub(crate) audio: Option<PcmInput>,
+    pub(crate) audio: Option<PcmRoute>,
 }
 
 #[derive(Debug, Default)]
 struct ScreenSuspension {
-    requested: AtomicBool,
-    decoder_active: AtomicBool,
+    decoders: Mutex<ScreenDecoders>,
+    released: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct ScreenDecoders {
+    suspended: bool,
+    reserved: usize,
+}
+
+impl ScreenSuspension {
+    fn decoders(&self) -> MutexGuard<'_, ScreenDecoders> {
+        self.decoders.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_suspended(&self) -> bool {
+        self.decoders().suspended
+    }
+
+    fn reserve(self: &Arc<Self>) -> Option<DecoderReservation> {
+        let mut decoders = self.decoders();
+        if decoders.suspended {
+            return None;
+        }
+        decoders.reserved += 1;
+        Some(DecoderReservation(Arc::clone(self)))
+    }
+
+    fn suspend(&self, timeout: Duration) -> Result<(), String> {
+        let mut decoders = self.decoders();
+        decoders.suspended = true;
+        let (mut decoders, _) = self
+            .released
+            .wait_timeout_while(decoders, timeout, |decoders| decoders.reserved > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        if decoders.reserved > 0 {
+            decoders.suspended = false;
+            return Err("the CarPlay screen decoder did not release for video".to_owned());
+        }
+        Ok(())
+    }
+
+    fn resume(&self) {
+        self.decoders().suspended = false;
+    }
+}
+
+#[derive(Debug)]
+struct DecoderReservation(Arc<ScreenSuspension>);
+
+impl Drop for DecoderReservation {
+    fn drop(&mut self) {
+        self.0.decoders().reserved -= 1;
+        self.0.released.notify_all();
+    }
 }
 
 struct MediaSupervisor {
@@ -268,6 +323,7 @@ struct MediaSupervisor {
     screen_suspension: Arc<ScreenSuspension>,
     recording_requested: bool,
     video_audio_mixer: bool,
+    video_pcm: Option<PcmRoute>,
     flush_state: Arc<Mutex<AudioFlushState>>,
     audio_stream_latencies: Arc<Mutex<Vec<AudioStreamLatencyStatus>>>,
 }
@@ -584,6 +640,7 @@ impl LiveMediaRuntime {
             screen_suspension: Arc::new(ScreenSuspension::default()),
             recording_requested: false,
             video_audio_mixer: false,
+            video_pcm: None,
             flush_state,
             audio_stream_latencies: Arc::clone(&audio_stream_latencies),
         };
@@ -896,9 +953,9 @@ impl MediaController {
                         let _ = reply.send(Ok(()));
                     }
                     MediaCommand::Record(reply) => {
-                        let _ = reply.send(Ok(true));
+                        let _ = reply.send(Ok(()));
                     }
-                    MediaCommand::BeginVideoPlayback(reply) => {
+                    MediaCommand::BeginVideoPlayback { reply, .. } => {
                         let _ = reply.send(Err("no display in tests".to_owned()));
                     }
                     MediaCommand::EndVideoPlayback(reply) => {
@@ -956,20 +1013,8 @@ impl MediaController {
         })
     }
 
-    pub(crate) fn record(&self) -> Result<bool, String> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        match self.commands.try_send(MediaCommand::Record(reply_tx)) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                return Err("media command queue is full; request rejected".to_owned());
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                return Err("media supervisor is stopped".to_owned());
-            }
-        }
-        reply_rx
-            .recv_timeout(COMMAND_TIMEOUT)
-            .map_err(|_| "media command did not complete within its bound".to_owned())?
+    pub(crate) fn record(&self) -> Result<(), String> {
+        self.call(MediaCommand::Record)
     }
 
     pub(crate) fn set_ducking(
@@ -1017,10 +1062,11 @@ impl MediaController {
     }
 
     pub(crate) fn begin_video_playback(&self) -> Result<VideoOutputs, String> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let expires_at = Instant::now() + COMMAND_TIMEOUT;
+        let (reply, reply_rx) = mpsc::sync_channel(0);
         match self
             .commands
-            .try_send(MediaCommand::BeginVideoPlayback(reply_tx))
+            .try_send(MediaCommand::BeginVideoPlayback { expires_at, reply })
         {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
@@ -1154,18 +1200,25 @@ impl MediaSupervisor {
                 let result = self.teardown_streams(&streams);
                 let _ = reply.send(result);
             }
-            MediaCommand::BeginVideoPlayback(reply) => {
-                let result = self.begin_video_playback();
-                let _ = reply.send(result);
+            MediaCommand::BeginVideoPlayback { expires_at, reply } => {
+                self.hand_off_video(expires_at, &reply);
             }
             MediaCommand::EndVideoPlayback(reply) => {
-                self.screen_suspension
-                    .requested
-                    .store(false, Ordering::Release);
-                tracing::info!("CarPlay screen decoding resumes after video");
-                let result = self.release_video_audio_mixer();
+                let result = self.end_video_playback();
                 let _ = reply.send(result);
             }
+        }
+    }
+
+    fn hand_off_video(
+        &mut self,
+        expires_at: Instant,
+        reply: &SyncSender<Result<VideoOutputs, String>>,
+    ) {
+        if hand_off(expires_at, reply, || self.begin_video_playback())
+            && let Err(error) = self.end_video_playback()
+        {
+            tracing::warn!(error, "undoing a CarPlay video start failed");
         }
     }
 
@@ -1174,45 +1227,40 @@ impl MediaSupervisor {
             .display
             .clone()
             .ok_or_else(|| "video playback needs the display runtime".to_owned())?;
-        self.screen_suspension
-            .requested
-            .store(true, Ordering::Release);
-        let deadline = Instant::now() + SCREEN_RELEASE_TIMEOUT;
-        while self
-            .screen_suspension
-            .decoder_active
-            .load(Ordering::Acquire)
-        {
-            if Instant::now() >= deadline {
-                self.screen_suspension
-                    .requested
-                    .store(false, Ordering::Release);
-                return Err("the CarPlay screen decoder did not release for video".to_owned());
-            }
-            thread::sleep(SCREEN_RELEASE_POLL);
-        }
+        self.screen_suspension.suspend(SCREEN_RELEASE_TIMEOUT)?;
         if let Err(error) = self.start_video_audio_mixer() {
             tracing::warn!(error, "the audio mixer could not start for CarPlay video");
         }
-        let audio = match self
+        let input = self
             .audio
             .lock()
             .map_err(|_| "audio backend lock is poisoned".to_owned())?
             .as_ref()
-        {
-            Some(backend) => match backend.attach_pcm_input() {
-                Ok(input) => Some(input),
-                Err(error) => {
-                    tracing::warn!(%error, "CarPlay video will play without sound");
-                    None
-                }
-            },
+            .map(LinuxAudioBackend::attach_pcm_input);
+        self.video_pcm = match input {
+            Some(Ok(input)) => Some(PcmRoute::new(input)),
+            Some(Err(error)) => {
+                tracing::warn!(%error, "CarPlay video will play without sound");
+                None
+            }
             None => {
                 tracing::warn!("CarPlay video will play without sound; the mixer is not running");
                 None
             }
         };
-        Ok(VideoOutputs { display, audio })
+        Ok(VideoOutputs {
+            display,
+            audio: self.video_pcm.clone(),
+        })
+    }
+
+    fn end_video_playback(&mut self) -> Result<(), String> {
+        self.screen_suspension.resume();
+        tracing::info!("CarPlay screen decoding resumes after video");
+        if let Some(route) = self.video_pcm.take() {
+            route.disconnect();
+        }
+        self.release_video_audio_mixer()
     }
 
     fn start_video_audio_mixer(&mut self) -> Result<(), String> {
@@ -1365,12 +1413,12 @@ impl MediaSupervisor {
                 self.audio_stream_generations.remove(&key);
                 return Err(error);
             }
-            if self.recording_requested {
-                let backend_started = self
-                    .audio
-                    .lock()
-                    .map_err(|_| "audio backend lock is poisoned".to_owned())?
-                    .is_some();
+            let backend_started = self
+                .audio
+                .lock()
+                .map_err(|_| "audio backend lock is poisoned".to_owned())?
+                .is_some();
+            if self.recording_requested || backend_started {
                 let configured = if backend_started {
                     let stream = audio_stream_config(audio_descriptor);
                     self.with_audio_if_started(|audio| audio.configure_stream(stream, generation))
@@ -1393,7 +1441,7 @@ impl MediaSupervisor {
                     self.refresh_audio_stream_latencies()?;
                     return Err(error);
                 }
-                recording_reactivated = true;
+                recording_reactivated = self.recording_requested;
             }
         }
         let worker = match (descriptor, sockets) {
@@ -1425,6 +1473,11 @@ impl MediaSupervisor {
                     .ok_or_else(|| "audio stream generation is absent".to_owned())?;
                 let feedback_clock = Arc::clone(&self.feedback_clock);
                 let flush_state = Arc::clone(&self.flush_state);
+                let flush_generation = self
+                    .flush_state
+                    .lock()
+                    .map_err(|_| "audio flush state lock is poisoned".to_owned())?
+                    .generation;
                 let microphone_route = MicrophoneInputRoute::BuiltInSuperbird;
                 let echo_reference = self.echo_reference.clone();
                 thread::Builder::new()
@@ -1443,6 +1496,7 @@ impl MediaSupervisor {
                             thread_cancellation,
                             feedback_clock,
                             flush_state,
+                            flush_generation,
                             microphone_route,
                             echo_reference,
                             generation,
@@ -1505,27 +1559,21 @@ impl MediaSupervisor {
         Ok(())
     }
 
-    fn start_recording(&mut self) -> Result<bool, String> {
-        self.recording_requested = true;
-        let Some(needs_audio) =
-            recording_audio_requirement(self.audio_output_enabled, self.audio_descriptors.len())?
-        else {
-            return Ok(false);
-        };
-        if !needs_audio {
-            self.update_progress(|progress| progress.recording = true);
-            return Ok(true);
-        }
-        if self
-            .audio
-            .lock()
-            .map_err(|_| "audio backend lock is poisoned".to_owned())?
-            .is_none()
+    fn start_recording(&mut self) -> Result<(), String> {
+        let needs_mixer =
+            recording_needs_mixer(self.audio_output_enabled, self.audio_descriptors.len())?;
+        if needs_mixer
+            && self
+                .audio
+                .lock()
+                .map_err(|_| "audio backend lock is poisoned".to_owned())?
+                .is_none()
         {
             self.start_audio_backend()?;
         }
+        self.recording_requested = true;
         self.update_progress(|progress| progress.recording = true);
-        Ok(true)
+        Ok(())
     }
 
     fn audio_streams(&self) -> Vec<AudioStreamConfig> {
@@ -1610,6 +1658,14 @@ impl MediaSupervisor {
             });
             return Err(format!("applying initial mute state failed: {error}"));
         }
+        if let Some(route) = &self.video_pcm {
+            match backend.attach_pcm_input() {
+                Ok(input) => route.connect(input),
+                Err(error) => {
+                    tracing::warn!(%error, "CarPlay video lost its sound with the old audio mixer");
+                }
+            }
+        }
         let mut active = self
             .audio
             .lock()
@@ -1620,6 +1676,9 @@ impl MediaSupervisor {
     }
 
     fn stop_audio_backend(&mut self) -> Result<(), String> {
+        if let Some(route) = &self.video_pcm {
+            route.disconnect();
+        }
         let active = self
             .audio
             .lock()
@@ -1634,17 +1693,12 @@ impl MediaSupervisor {
     }
 
     fn flush_audio(&mut self, point: FlushPoint) -> Result<(), String> {
-        {
-            let mut state = self
-                .flush_state
-                .lock()
-                .map_err(|_| "audio flush state lock is poisoned".to_owned())?;
-            state.generation = state.generation.wrapping_add(1);
-            if state.generation == 0 {
-                state.generation = 1;
-            }
-            state.point = Some(point);
-        }
+        let mut state = self
+            .flush_state
+            .lock()
+            .map_err(|_| "audio flush state lock is poisoned".to_owned())?;
+        state.generation = state.generation.wrapping_add(1).max(1);
+        state.point = Some(point);
         self.feedback_clock.clear_origins();
         if self.recording_requested && !self.audio_descriptors.is_empty() {
             self.with_audio_if_started(LinuxAudioBackend::flush)?;
@@ -1803,22 +1857,7 @@ impl MediaSupervisor {
                     .and_then(|result| result),
             );
         }
-        match self.audio.lock() {
-            Ok(mut active) => {
-                if let Some(audio) = active.take() {
-                    record_cleanup_result(
-                        &mut failure,
-                        audio
-                            .shutdown()
-                            .map_err(|error| format!("stopping USB audio mixer failed: {error}")),
-                    );
-                }
-            }
-            Err(_) => record_cleanup_result(
-                &mut failure,
-                Err("audio backend lock is poisoned".to_owned()),
-            ),
-        }
+        record_cleanup_result(&mut failure, self.stop_audio_backend());
         self.audio_descriptors.clear();
         self.audio_stream_generations.clear();
         if let Ok(mut latencies) = self.audio_stream_latencies.lock() {
@@ -1860,16 +1899,29 @@ fn record_cleanup_result(failure: &mut Option<String>, result: Result<(), String
     }
 }
 
-fn recording_audio_requirement(
+fn recording_needs_mixer(
     audio_output_enabled: bool,
     negotiated_audio_streams: usize,
-) -> Result<Option<bool>, String> {
-    match (audio_output_enabled, negotiated_audio_streams) {
-        (false, 0) => Ok(Some(false)),
-        (false, _) => Err("audio stream arrived while audio output was disabled".to_owned()),
-        (true, 0) => Ok(None),
-        (true, _) => Ok(Some(true)),
+) -> Result<bool, String> {
+    if !audio_output_enabled && negotiated_audio_streams > 0 {
+        return Err("audio stream arrived while audio output was disabled".to_owned());
     }
+    Ok(negotiated_audio_streams > 0)
+}
+
+fn hand_off<T>(
+    expires_at: Instant,
+    reply: &SyncSender<Result<T, String>>,
+    start: impl FnOnce() -> Result<T, String>,
+) -> bool {
+    if Instant::now() >= expires_at {
+        tracing::warn!("ignored a CarPlay video request that nobody waits for any more");
+        return false;
+    }
+    let started = start();
+    let failed = started.is_err();
+    let abandoned = reply.send(started).is_err();
+    failed || abandoned
 }
 
 fn timing_worker(
@@ -1933,6 +1985,43 @@ fn timing_worker(
     Ok(())
 }
 
+struct ScreenBackend {
+    video: LinuxVideoBackend,
+    _reservation: DecoderReservation,
+}
+
+impl ScreenBackend {
+    fn start(
+        suspension: &Arc<ScreenSuspension>,
+        start: impl FnOnce() -> prelude_media::Result<LinuxVideoBackend>,
+    ) -> prelude_media::Result<Option<Self>> {
+        let Some(reservation) = suspension.reserve() else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            video: start()?,
+            _reservation: reservation,
+        }))
+    }
+
+    const fn video(&self) -> &LinuxVideoBackend {
+        &self.video
+    }
+
+    fn shutdown(self) -> prelude_media::Result<()> {
+        self.video.shutdown().map(|_| ())
+    }
+}
+
+fn request_wanted_keyframe(wanted: &mut bool, event_commands: &SyncSender<EventWorkerCommand>) {
+    if *wanted {
+        *wanted = matches!(
+            event_commands.try_send(EventWorkerCommand::ForceKeyFrame),
+            Err(TrySendError::Full(_))
+        );
+    }
+}
+
 struct ScreenWorkerContext {
     listener: TcpListener,
     peer: SocketAddrV6,
@@ -1985,31 +2074,27 @@ fn screen_worker(context: ScreenWorkerContext) -> Result<(), String> {
         .map_err(|error| format!("setting screen timeout failed: {error}"))?;
     let mut decoder = ScreenWireDecoder::new(*key, ScreenWireLimits::default())
         .map_err(|error| format!("initializing screen decoder failed: {error}"))?;
-    let mut backend: Option<LinuxVideoBackend> = None;
+    let mut backend: Option<ScreenBackend> = None;
     let mut last_configuration = None;
     let mut suspended = false;
+    let mut keyframe_wanted = false;
     let mut frame_ordinal = 0_u64;
     let mut input = [0_u8; 64 * 1024];
     let mut next_diagnostic = Instant::now() + VIDEO_DIAGNOSTIC_INTERVAL;
     'screen: while !cancellation.is_cancelled() {
-        if suspension.requested.load(Ordering::Acquire) {
+        if suspension.is_suspended() {
             if let Some(active) = backend.take() {
                 active
                     .shutdown()
                     .map_err(|error| format!("pausing the video backend failed: {error}"))?;
                 tracing::info!("paused CarPlay screen decoding for video playback");
             }
-            suspension.decoder_active.store(false, Ordering::Release);
             suspended = true;
-        } else if suspended {
-            suspended = false;
-            if event_commands
-                .try_send(EventWorkerCommand::ForceKeyFrame)
-                .is_err()
-            {
-                tracing::debug!("could not request a keyframe after video playback");
-            }
+            keyframe_wanted = false;
+        } else if std::mem::take(&mut suspended) {
+            keyframe_wanted = true;
         }
+        request_wanted_keyframe(&mut keyframe_wanted, &event_commands);
         let now = Instant::now();
         if now >= next_diagnostic {
             next_diagnostic = now + VIDEO_DIAGNOSTIC_INTERVAL;
@@ -2024,7 +2109,7 @@ fn screen_worker(context: ScreenWorkerContext) -> Result<(), String> {
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                poll_video_backend(backend.as_ref(), &event_commands)?;
+                poll_video_backend(backend.as_ref().map(ScreenBackend::video), &event_commands)?;
                 continue;
             }
             Err(error) => return Err(format!("reading screen stream failed: {error}")),
@@ -2050,24 +2135,25 @@ fn screen_worker(context: ScreenWorkerContext) -> Result<(), String> {
                     match backend.as_ref() {
                         Some(active) => {
                             active
+                                .video
                                 .submit_configuration(configuration)
                                 .map_err(|error| {
                                     format!("updating video configuration failed: {error}")
                                 })?
                         }
                         None => {
-                            backend = Some(
+                            backend = ScreenBackend::start(&suspension, || {
                                 LinuxVideoBackend::start_with_display(
                                     video,
                                     configuration,
                                     video_synchronization.clone(),
                                     display.clone(),
                                 )
-                                .map_err(|error| {
-                                    format!("starting the video backend failed: {error}")
-                                })?,
-                            );
-                            suspension.decoder_active.store(true, Ordering::Release);
+                            })
+                            .map_err(|error| {
+                                format!("starting the video backend failed: {error}")
+                            })?;
+                            suspended = backend.is_none();
                         }
                     }
                 }
@@ -2078,6 +2164,7 @@ fn screen_worker(context: ScreenWorkerContext) -> Result<(), String> {
                         .latency()
                         .record_arrival(frame.nonce_counter, arrived_at);
                     let idr = frame.is_key_frame();
+                    keyframe_wanted &= !idr;
                     if suspended {
                         continue;
                     }
@@ -2085,18 +2172,19 @@ fn screen_worker(context: ScreenWorkerContext) -> Result<(), String> {
                         let Some(configuration) = last_configuration.clone().filter(|_| idr) else {
                             continue;
                         };
-                        backend = Some(
+                        backend = ScreenBackend::start(&suspension, || {
                             LinuxVideoBackend::start_with_display(
                                 video,
                                 configuration,
                                 video_synchronization.clone(),
                                 display.clone(),
                             )
-                            .map_err(|error| {
-                                format!("restarting the video backend failed: {error}")
-                            })?,
-                        );
-                        suspension.decoder_active.store(true, Ordering::Release);
+                        })
+                        .map_err(|error| format!("restarting the video backend failed: {error}"))?;
+                        if backend.is_none() {
+                            suspended = true;
+                            continue;
+                        }
                         tracing::info!("CarPlay screen decoding resumed on a keyframe");
                     }
                     if frame_ordinal == 1 {
@@ -2131,6 +2219,7 @@ fn screen_worker(context: ScreenWorkerContext) -> Result<(), String> {
                         .ok_or_else(|| {
                             "screen frame arrived before backend configuration".to_owned()
                         })?
+                        .video
                         .submit_frame(frame)
                         .map_err(|error| format!("submitting a video frame failed: {error}"))
                         .map(|_| ())?;
@@ -2139,10 +2228,9 @@ fn screen_worker(context: ScreenWorkerContext) -> Result<(), String> {
                 ScreenWireEvent::Teardown => break 'screen,
             }
         }
-        poll_video_backend(backend.as_ref(), &event_commands)?;
+        poll_video_backend(backend.as_ref().map(ScreenBackend::video), &event_commands)?;
     }
     let _ = decoder.teardown();
-    suspension.decoder_active.store(false, Ordering::Release);
     if let Some(active) = backend {
         active
             .shutdown()
@@ -2356,6 +2444,7 @@ fn audio_worker(
     cancellation: CancellationToken,
     feedback_clock: Arc<FeedbackClock>,
     flush_state: Arc<Mutex<AudioFlushState>>,
+    mut flush_generation: u64,
     microphone_route: MicrophoneInputRoute,
     echo_reference: prelude_media::EchoReference,
     stream_generation: u64,
@@ -2386,10 +2475,6 @@ fn audio_worker(
     let mut control_input = [0_u8; MAXIMUM_AUDIO_CONTROL_BYTES];
     let mut preroll = AudioPreroll::default();
     let mut microphone_activity = MicrophoneActivityGuard::new(Arc::clone(&progress));
-    let mut flush_generation = flush_state
-        .lock()
-        .map_err(|_| "audio flush state lock is poisoned".to_owned())?
-        .generation;
     let mut next_playback_level_diagnostic = Instant::now();
     let stream_key = StreamKey {
         stream_type: descriptor.stream_type(),
@@ -2460,7 +2545,11 @@ fn audio_worker(
         for event in events {
             match event {
                 AudioWireEvent::Started(origin) => {
-                    feedback_clock.set_origin(stream_key, origin)?;
+                    if !unless_flushed(&flush_state, flush_generation, || {
+                        feedback_clock.set_origin(stream_key, origin)
+                    })? {
+                        break;
+                    }
                     if microphone.is_none() && !microphone_failed {
                         if let Some(microphone_descriptor) = descriptor.microphone.as_ref() {
                             match start_microphone(
@@ -2534,10 +2623,14 @@ fn audio_worker(
                             next_playback_level_diagnostic = now + Duration::from_secs(2);
                         }
                     }
-                    let active = backend
-                        .lock()
-                        .map_err(|_| "audio backend lock is poisoned".to_owned())?;
-                    if let Some(active) = active.as_ref() {
+                    let submitted = unless_flushed(&flush_state, flush_generation, || {
+                        let active = backend
+                            .lock()
+                            .map_err(|_| "audio backend lock is poisoned".to_owned())?;
+                        let Some(active) = active.as_ref() else {
+                            preroll.push(frame);
+                            return Ok(());
+                        };
                         for pending in preroll.drain() {
                             submit_audio_frame(
                                 active,
@@ -2547,9 +2640,10 @@ fn audio_worker(
                                 true,
                             )?;
                         }
-                        submit_audio_frame(active, stream_generation, frame, &progress, false)?;
-                    } else {
-                        preroll.push(frame);
+                        submit_audio_frame(active, stream_generation, frame, &progress, false)
+                    })?;
+                    if !submitted {
+                        break;
                     }
                 }
                 AudioWireEvent::Teardown { .. } => break 'audio,
@@ -2702,6 +2796,20 @@ fn submit_audio_frame(
             Err(format!("{context}: {error}"))
         }
     }
+}
+
+fn unless_flushed(
+    flush_state: &Mutex<AudioFlushState>,
+    generation: u64,
+    operation: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let state = flush_state
+        .lock()
+        .map_err(|_| "audio flush state lock is poisoned".to_owned())?;
+    if state.generation != generation {
+        return Ok(false);
+    }
+    operation().map(|()| true)
 }
 
 fn apply_pending_audio_flush(
@@ -3359,20 +3467,99 @@ mod tests {
     }
 
     #[test]
-    fn recording_waits_for_negotiated_audio_when_audio_is_advertised() {
-        assert_eq!(
-            recording_audio_requirement(false, 0).expect("screen-only recording"),
-            Some(false)
-        );
-        assert_eq!(
-            recording_audio_requirement(true, 1).expect("audio recording"),
-            Some(true)
-        );
-        assert_eq!(
-            recording_audio_requirement(true, 0).expect("deferred audio recording"),
-            None
-        );
-        assert!(recording_audio_requirement(false, 1).is_err());
+    fn recording_starts_the_mixer_only_once_audio_is_negotiated() {
+        assert_eq!(recording_needs_mixer(false, 0), Ok(false));
+        assert_eq!(recording_needs_mixer(true, 0), Ok(false));
+        assert_eq!(recording_needs_mixer(true, 1), Ok(true));
+        assert!(recording_needs_mixer(false, 1).is_err());
+    }
+
+    #[test]
+    fn video_waits_for_every_screen_decoder_to_close() {
+        let suspension = Arc::new(ScreenSuspension::default());
+        suspension
+            .suspend(Duration::ZERO)
+            .expect("no decoder is running");
+        assert!(suspension.reserve().is_none(), "no decoder starts late");
+        suspension.resume();
+
+        let first = suspension.reserve().expect("first decoder");
+        let second = suspension.reserve().expect("second decoder");
+        assert!(suspension.suspend(Duration::from_millis(1)).is_err());
+        assert!(!suspension.is_suspended(), "a refused video resumes");
+
+        let waiting = Arc::clone(&suspension);
+        let video = thread::spawn(move || waiting.suspend(Duration::from_secs(5)));
+        while !suspension.is_suspended() {
+            thread::yield_now();
+        }
+        drop(first);
+        assert!(!video.is_finished());
+        drop(second);
+        video.join().expect("video thread").expect("released");
+        assert!(suspension.is_suspended());
+    }
+
+    #[test]
+    fn abandoned_video_starts_are_undone() {
+        let later = || Instant::now() + Duration::from_secs(5);
+        let (reply, received) = mpsc::sync_channel(0);
+        let caller = thread::spawn(move || received.recv());
+        assert!(!hand_off(later(), &reply, || Ok(7)));
+        assert_eq!(caller.join().expect("caller"), Ok(Ok(7)));
+
+        let (reply, received) = mpsc::sync_channel(0);
+        drop(received);
+        assert!(hand_off(later(), &reply, || Ok(7)));
+        assert!(!hand_off(
+            Instant::now(),
+            &reply,
+            || -> Result<u8, String> { panic!("an expired request must not start") }
+        ));
+
+        let (reply, received) = mpsc::sync_channel(0);
+        let caller = thread::spawn(move || received.recv());
+        assert!(hand_off(later(), &reply, || Err::<u8, _>(
+            "lock".to_owned()
+        )));
+        assert_eq!(caller.join().expect("caller"), Ok(Err("lock".to_owned())));
+    }
+
+    #[test]
+    fn a_wanted_keyframe_is_requested_until_the_queue_takes_it() {
+        let (events, received) = mpsc::sync_channel(1);
+        events
+            .try_send(EventWorkerCommand::IapSendMessage(Vec::new()))
+            .expect("fill the queue");
+        let mut wanted = true;
+        request_wanted_keyframe(&mut wanted, &events);
+        assert!(wanted);
+        received.try_recv().expect("queued message");
+        request_wanted_keyframe(&mut wanted, &events);
+        assert!(!wanted);
+        assert!(matches!(
+            received.try_recv(),
+            Ok(EventWorkerCommand::ForceKeyFrame)
+        ));
+        request_wanted_keyframe(&mut wanted, &events);
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn audio_from_before_a_flush_is_never_published() {
+        let flush_state = Mutex::new(AudioFlushState::default());
+        let mut published = 0;
+        let mut publish = |generation| {
+            unless_flushed(&flush_state, generation, || {
+                published += 1;
+                Ok(())
+            })
+        };
+        assert_eq!(publish(0), Ok(true));
+        flush_state.lock().expect("flush state").generation = 1;
+        assert_eq!(publish(0), Ok(false));
+        assert_eq!(publish(1), Ok(true));
+        assert_eq!(published, 2);
     }
 
     #[test]

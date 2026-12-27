@@ -35,8 +35,10 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::from_default_env())
         .with_target(false)
         .init();
-    preluded::invalidate_stale_gstreamer_registry();
     let arguments = Arguments::parse();
+    if !arguments.diagnose {
+        preluded::invalidate_stale_gstreamer_registry();
+    }
     #[cfg(all(target_os = "linux", feature = "linux-media"))]
     if !arguments.diagnose
         && let Err(error) = std::thread::Builder::new()
@@ -200,7 +202,7 @@ async fn main() -> Result<()> {
     let host_ui_wake = host_ui.as_ref().map(HostUi::wake);
 
     if arguments.diagnose {
-        daemon.poll()?;
+        daemon.diagnose();
         println!("{}", daemon.diagnostics_json()?);
         return Ok(());
     }
@@ -256,9 +258,12 @@ async fn main() -> Result<()> {
         for event in host_ui_events {
             let event = match event {
                 HostUiEvent::SettingsCommitted(event) => event,
-                HostUiEvent::ConnectPhone(address) => {
-                    if let Some(wireless) = &wireless {
-                        connect_phone(&mut daemon, &wireless.directory(), &address);
+                HostUiEvent::ConnectPhone { address, attempt } => {
+                    let paging = wireless.as_ref().is_some_and(|wireless| {
+                        connect_phone(&mut daemon, &wireless.directory(), &address)
+                    });
+                    if !paging && let Some(host_ui) = &host_ui {
+                        host_ui.connect_failed(attempt);
                     }
                     continue;
                 }
@@ -292,7 +297,7 @@ async fn main() -> Result<()> {
             let mut candidate_config = settings_base_config.clone();
             if let Err(error) = event
                 .settings
-                .apply_to_config_preserving_equalizer(&mut candidate_config)
+                .apply_to_config_preserving_live_edits(&mut candidate_config)
             {
                 warn!(%error, "host settings could not be applied");
                 continue;
@@ -422,19 +427,30 @@ fn connect_phone(
     daemon: &mut Daemon<CombinedDeviceDiscovery, SelectedRuntime>,
     directory: &WirelessPhoneDirectory,
     address: &str,
-) {
+) -> bool {
     if let Err(error) = daemon.choose_wireless() {
         warn!(%error, "could not stop the USB phone's session");
+        return false;
     }
-    if let Some(active) = directory.active().filter(|active| active != address) {
-        if let Err(error) = daemon.stop() {
+    let active = directory.active();
+    if directory.has_session() && active.as_deref() != Some(address) {
+        if let Err(error) = daemon.release_projection() {
             warn!(%error, "could not stop the current phone's session");
+            return false;
         }
-        directory.disconnect(&active);
+        if let Some(active) = active {
+            directory.disconnect(&active);
+        }
     }
     match directory.connect(address) {
-        Ok(()) => info!(peer = address, "paging the phone chosen in settings"),
-        Err(error) => warn!(peer = address, %error, "could not connect the chosen phone"),
+        Ok(()) => {
+            info!(peer = address, "paging the phone chosen in settings");
+            true
+        }
+        Err(error) => {
+            warn!(peer = address, %error, "could not connect the chosen phone");
+            false
+        }
     }
 }
 

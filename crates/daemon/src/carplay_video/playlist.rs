@@ -25,10 +25,8 @@ impl Remote {
         } else {
             (false, url.strip_prefix("http://")?)
         };
-        let (authority, target) = match rest.find('/') {
-            Some(index) => (&rest[..index], &rest[index..]),
-            None => (rest, "/"),
-        };
+        let rest = rest.split('#').next()?;
+        let (authority, target) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
         let authority = authority.rsplit('@').next()?;
         let (host, port) = split_authority(authority, if secure { 443 } else { 80 })?;
         if host.is_empty() {
@@ -38,7 +36,11 @@ impl Remote {
             secure,
             host,
             port,
-            target: target.to_owned(),
+            target: if target.starts_with('/') {
+                target.to_owned()
+            } else {
+                format!("/{target}")
+            },
         })
     }
 
@@ -69,6 +71,7 @@ impl Remote {
         if self.secure { "https" } else { "http" }
     }
 
+    #[cfg(test)]
     pub(crate) fn url(&self) -> String {
         format!("{}://{}{}", self.scheme(), self.authority(), self.target)
     }
@@ -127,10 +130,14 @@ pub(crate) fn is_fairplay(text: &str) -> bool {
         })
 }
 
+const MEDIA_SEQUENCE_TAG: &str = "#EXT-X-MEDIA-SEQUENCE:";
+const DISCONTINUITY_SEQUENCE_TAG: &str = "#EXT-X-DISCONTINUITY-SEQUENCE:";
+const DISCONTINUITY_TAG: &str = "#EXT-X-DISCONTINUITY";
+const BYTE_RANGE_TAG: &str = "#EXT-X-BYTERANGE:";
 const SEGMENT_TAGS: [&str; 6] = [
     "#EXTINF:",
-    "#EXT-X-BYTERANGE:",
-    "#EXT-X-DISCONTINUITY",
+    BYTE_RANGE_TAG,
+    DISCONTINUITY_TAG,
     "#EXT-X-PROGRAM-DATE-TIME:",
     "#EXT-X-GAP",
     "#EXT-X-BITRATE:",
@@ -146,16 +153,21 @@ pub(crate) fn trim_to(text: &str, start_seconds: f64) -> Option<(String, f64)> {
     let mut duration = 0.0;
     let mut skipped_seconds = 0.0;
     let mut skipped_segments = 0_u64;
+    let mut skipped_discontinuities = 0_u64;
     let mut kept_segments = 0_u64;
-    let mut media_sequence = None;
+    let mut media_sequence = 0;
+    let mut discontinuity_sequence = None;
+    let mut previous_range = None;
     for line in text.lines().map(|line| line.trim_end_matches('\r')) {
-        if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
-            media_sequence = value.trim().parse::<u64>().ok();
+        if let Some(value) = line.strip_prefix(MEDIA_SEQUENCE_TAG) {
+            media_sequence = value.trim().parse::<u64>().unwrap_or(0);
             continue;
         }
-        if SEGMENT_TAGS.iter().any(|tag| line.starts_with(tag))
-            && !line.starts_with("#EXT-X-DISCONTINUITY-SEQUENCE")
-        {
+        if let Some(value) = line.strip_prefix(DISCONTINUITY_SEQUENCE_TAG) {
+            discontinuity_sequence = value.trim().parse::<u64>().ok();
+            continue;
+        }
+        if SEGMENT_TAGS.iter().any(|tag| line.starts_with(tag)) {
             if let Some(value) = line.strip_prefix("#EXTINF:") {
                 duration = value
                     .split(',')
@@ -163,50 +175,100 @@ pub(crate) fn trim_to(text: &str, start_seconds: f64) -> Option<(String, f64)> {
                     .and_then(|seconds| seconds.trim().parse::<f64>().ok())
                     .unwrap_or(0.0);
             }
-            pending.push(line);
+            pending.push(line.to_owned());
             continue;
         }
         if line.is_empty() || line.starts_with('#') {
             if kept_segments == 0 {
-                header.push(line);
+                header.push(line.to_owned());
             } else {
-                body.push(line);
+                body.push(line.to_owned());
             }
             continue;
         }
+        let range = pending
+            .iter()
+            .find_map(|tag| tag.strip_prefix(BYTE_RANGE_TAG))
+            .map(|value| ByteRange::parse(line, value, previous_range.as_ref()));
         if kept_segments == 0 && skipped_seconds + duration <= start_seconds {
             skipped_seconds += duration;
             skipped_segments += 1;
+            skipped_discontinuities += pending
+                .iter()
+                .filter(|tag| tag.starts_with(DISCONTINUITY_TAG))
+                .count() as u64;
         } else {
+            if kept_segments == 0
+                && let Some(range) = &range
+            {
+                let resolved = format!("{BYTE_RANGE_TAG}{}", range.as_ref()?.value());
+                if let Some(tag) = pending
+                    .iter_mut()
+                    .find(|tag| tag.starts_with(BYTE_RANGE_TAG))
+                {
+                    *tag = resolved;
+                }
+            }
             kept_segments += 1;
             body.append(&mut pending);
-            body.push(line);
+            body.push(line.to_owned());
         }
+        previous_range = range.flatten();
         pending.clear();
         duration = 0.0;
     }
     if kept_segments == 0 || skipped_segments == 0 {
         return None;
     }
-    let sequence = format!(
-        "#EXT-X-MEDIA-SEQUENCE:{}",
-        media_sequence.unwrap_or(0) + skipped_segments
-    );
-    let mut lines = Vec::with_capacity(header.len() + body.len() + 1);
-    let mut inserted = false;
-    for line in header {
-        lines.push(line.to_owned());
-        if !inserted && line.starts_with("#EXTM3U") {
-            lines.push(sequence.clone());
-            inserted = true;
-        }
+    let mut sequences = vec![format!(
+        "{MEDIA_SEQUENCE_TAG}{}",
+        media_sequence + skipped_segments
+    )];
+    if discontinuity_sequence.is_some() || skipped_discontinuities > 0 {
+        sequences.push(format!(
+            "{DISCONTINUITY_SEQUENCE_TAG}{}",
+            discontinuity_sequence.unwrap_or(0) + skipped_discontinuities
+        ));
     }
-    if !inserted {
-        lines.insert(0, sequence);
+    let first = header
+        .iter()
+        .position(|line| line.starts_with("#EXTM3U"))
+        .map_or(0, |index| index + 1);
+    header.splice(first..first, sequences);
+    header.append(&mut body);
+    header.push(String::new());
+    Some((header.join("\n"), skipped_seconds))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ByteRange<'a> {
+    uri: &'a str,
+    length: u64,
+    start: u64,
+    end: u64,
+}
+
+impl<'a> ByteRange<'a> {
+    fn parse(uri: &'a str, value: &str, previous: Option<&Self>) -> Option<Self> {
+        let (length, start) = match value.trim().split_once('@') {
+            Some((length, start)) => (length, start.parse().ok()?),
+            None => (
+                value.trim(),
+                previous.filter(|previous| previous.uri == uri)?.end,
+            ),
+        };
+        let length = length.parse().ok()?;
+        Some(Self {
+            uri,
+            length,
+            start,
+            end: start.checked_add(length)?,
+        })
     }
-    lines.extend(body.into_iter().map(str::to_owned));
-    lines.push(String::new());
-    Some((lines.join("\n"), skipped_seconds))
+
+    fn value(&self) -> String {
+        format!("{}@{}", self.length, self.start)
+    }
 }
 
 pub(crate) fn rewrite(base: &Remote, text: &str) -> String {
@@ -223,24 +285,68 @@ pub(crate) fn rewrite(base: &Remote, text: &str) -> String {
         } else if line.starts_with('#') {
             output.push_str(&rewrite_tag_uri(base, line));
         } else {
-            output.push_str(&rewrite_uri(base, line));
+            output.push_str(&localize(base, line));
         }
         output.push('\n');
     }
     output
 }
 
-fn rewrite_uri(base: &Remote, uri: &str) -> String {
+pub(crate) fn localize(base: &Remote, uri: &str) -> String {
     let absolute = if uri.starts_with("http://") || uri.starts_with("https://") {
         uri.to_owned()
     } else if let Some(rest) = uri.strip_prefix("//") {
         format!("{}://{rest}", base.scheme())
     } else if uri.starts_with('/') {
         format!("{}://{}{uri}", base.scheme(), base.authority())
+    } else if climbs(uri) && !has_scheme(uri) {
+        let path = base.target.split('?').next().unwrap_or("/");
+        let directory = &path[..path.rfind('/').map_or(0, |index| index + 1)];
+        format!("{}://{}{directory}{uri}", base.scheme(), base.authority())
     } else {
         return uri.to_owned();
     };
-    local_path(&absolute).unwrap_or(absolute)
+    let Some(mut remote) = Remote::parse(&absolute) else {
+        return absolute;
+    };
+    if climbs(&remote.target) {
+        remote.target = without_dot_segments(&remote.target);
+    }
+    remote.local_path()
+}
+
+fn split_path(target: &str) -> (&str, &str) {
+    target.split_at(target.find(['?', '#']).unwrap_or(target.len()))
+}
+
+fn climbs(uri: &str) -> bool {
+    split_path(uri).0.split('/').any(|segment| segment == "..")
+}
+
+fn has_scheme(uri: &str) -> bool {
+    uri.split_once(':')
+        .is_some_and(|(scheme, _)| !scheme.contains(['/', '?', '#']))
+}
+
+fn without_dot_segments(target: &str) -> String {
+    let (path, query) = split_path(target);
+    let mut kept = Vec::new();
+    let mut segments = path.split('/').skip(1).peekable();
+    while let Some(segment) = segments.next() {
+        let last = segments.peek().is_none();
+        match segment {
+            ".." | "." => {
+                if segment == ".." {
+                    kept.pop();
+                }
+                if last {
+                    kept.push("");
+                }
+            }
+            _ => kept.push(segment),
+        }
+    }
+    format!("/{}{query}", kept.join("/"))
 }
 
 fn rewrite_tag_uri(base: &Remote, line: &str) -> String {
@@ -255,7 +361,7 @@ fn rewrite_tag_uri(base: &Remote, line: &str) -> String {
     format!(
         "{}{}{}",
         &line[..value_start],
-        rewrite_uri(base, &line[value_start..value_end]),
+        localize(base, &line[value_start..value_end]),
         &line[value_end..]
     )
 }
@@ -283,7 +389,7 @@ struct Variant<'a> {
 }
 
 impl Variant<'_> {
-    fn cost(&self) -> (bool, bool, u8, u32, u64) {
+    fn cost(&self) -> (bool, bool, bool, u8, u32, u64) {
         let (size, distance) = match self.height {
             Some(height) if height <= MAXIMUM_VARIANT_HEIGHT => {
                 (0, MAXIMUM_VARIANT_HEIGHT - height)
@@ -296,7 +402,14 @@ impl Variant<'_> {
         } else {
             self.bandwidth
         };
-        (!self.has_video, self.dolby_audio, size, distance, bandwidth)
+        (
+            !self.has_video,
+            self.hevc,
+            self.dolby_audio,
+            size,
+            distance,
+            bandwidth,
+        )
     }
 }
 
@@ -328,11 +441,10 @@ fn filter_variants(text: &str) -> String {
         }
         index += 1;
     }
-    let decodable = || variants.iter().filter(|variant| variant.decodable);
-    let Some(chosen) = decodable()
-        .filter(|variant| !variant.hevc)
+    let Some(chosen) = variants
+        .iter()
+        .filter(|variant| variant.decodable)
         .min_by_key(|variant| variant.cost())
-        .or_else(|| decodable().min_by_key(|variant| variant.cost()))
     else {
         return text.to_owned();
     };
@@ -345,11 +457,28 @@ fn filter_variants(text: &str) -> String {
         output.push_str(line);
         output.push('\n');
     }
-    for line in [chosen.tag, chosen.uri] {
+    for line in [
+        &without_missing_groups(chosen.tag, audio.is_some()),
+        chosen.uri,
+    ] {
         output.push_str(line);
         output.push('\n');
     }
     output
+}
+
+fn without_missing_groups(tag: &str, has_audio: bool) -> String {
+    let kept: Vec<String> = attributes(tag_value(tag))
+        .into_iter()
+        .filter(|(name, value)| match *name {
+            "AUDIO" => has_audio,
+            "VIDEO" | "SUBTITLES" => false,
+            "CLOSED-CAPTIONS" => *value == "NONE",
+            _ => true,
+        })
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    format!("#EXT-X-STREAM-INF:{}", kept.join(","))
 }
 
 fn chosen_audio<'a>(header: &[&'a str], group: Option<&str>) -> Option<&'a str> {
@@ -613,5 +742,103 @@ mod tests {
         ));
         assert!(is_playlist(None, b"#EXTM3U\n"));
         assert!(is_playlist(Some("application/vnd.apple.mpegurl"), b""));
+    }
+
+    #[test]
+    fn urls_split_into_authority_target_and_fragment() {
+        let remote = Remote::parse("https://cdn.example?token=x%2Fy#frag").expect("query only");
+        assert_eq!(remote.host, "cdn.example");
+        assert_eq!(remote.target, "/?token=x%2Fy");
+        let remote = Remote::parse("http://[fe80::1]:8080/a%20b.ts?x=/#frag").expect("IPv6");
+        assert_eq!((remote.host.as_str(), remote.port), ("fe80::1", 8080));
+        assert_eq!(remote.target, "/a%20b.ts?x=/");
+        assert_eq!(Remote::parse("https://?x"), None);
+    }
+
+    #[test]
+    fn references_above_the_root_stay_on_their_host() {
+        let base = Remote::parse("https://host/a/master.m3u8?token=..%2F").expect("base");
+        for (uri, local) in [
+            ("../../seg.ts?sig=../x", "/~/https/host/seg.ts?sig=../x"),
+            ("../b/seg.ts", "/~/https/host/b/seg.ts"),
+            ("/c/../../seg.ts", "/~/https/host/seg.ts"),
+            ("https://cdn/x/../../y.ts", "/~/https/cdn/y.ts"),
+            ("//cdn.example/path", "/~/https/cdn.example/path"),
+            ("seg.ts?back=../x", "seg.ts?back=../x"),
+            ("b/seg.ts", "b/seg.ts"),
+            ("skd://key/../x", "skd://key/../x"),
+        ] {
+            assert_eq!(localize(&base, uri), local);
+        }
+    }
+
+    #[test]
+    fn video_beats_audio_only_even_when_it_is_hevc() {
+        let audio = "#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS=\"mp4a.40.2\"\naudio.m3u8\n";
+        let hevc = "#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"hvc1.2.4.L123.B0,mp4a.40.2\"\nhevc.m3u8\n";
+        let dolby = "#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"dvh1.05.06\"\ndolby.m3u8\n";
+        let chosen = |variants: &[&str]| {
+            filter_variants(&format!("#EXTM3U\n{}", variants.concat()))
+                .lines()
+                .last()
+                .map(str::to_owned)
+        };
+        assert_eq!(chosen(&[audio, hevc]).as_deref(), Some("hevc.m3u8"));
+        assert_eq!(chosen(&[audio, dolby]).as_deref(), Some("audio.m3u8"));
+    }
+
+    #[test]
+    fn stream_tags_name_only_renditions_that_remain() {
+        let stream = "#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS=\"avc1.4d401f,mp4a.40.2\",AUDIO=\"a\",VIDEO=\"v\",SUBTITLES=\"s\",CLOSED-CAPTIONS=";
+        let audio = "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"A\",URI=\"a.m3u8\"\n";
+        let filtered = filter_variants(&format!("#EXTM3U\n{audio}{stream}\"cc\"\nvideo.m3u8\n"));
+        assert!(filtered.contains(
+            "#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS=\"avc1.4d401f,mp4a.40.2\",AUDIO=\"a\"\nvideo.m3u8"
+        ));
+        let filtered = filter_variants(&format!("#EXTM3U\n{stream}NONE\nvideo.m3u8\n"));
+        assert!(filtered.contains(
+            "#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS=\"avc1.4d401f,mp4a.40.2\",CLOSED-CAPTIONS=NONE\n"
+        ));
+    }
+
+    #[test]
+    fn trimming_keeps_byte_ranges_resolvable() {
+        let playlist = |ranges: &[(&str, &str)]| {
+            let segments: String = ranges
+                .iter()
+                .map(|(range, uri)| format!("#EXTINF:4,\n#EXT-X-BYTERANGE:{range}\n{uri}\n"))
+                .collect();
+            format!("#EXTM3U\n{segments}#EXT-X-ENDLIST\n")
+        };
+        let trimmed =
+            |ranges: &[(&str, &str)]| trim_to(&playlist(ranges), 9.0).map(|(text, _)| text);
+        let chained = trimmed(&[("10@5", "a"), ("20", "a"), ("30", "a"), ("40", "a")])
+            .expect("chained ranges");
+        assert!(chained.contains("#EXT-X-BYTERANGE:30@35\na\n"));
+        assert!(chained.contains("#EXT-X-BYTERANGE:40\na\n"));
+        assert_eq!(trimmed(&[("10@5", "a"), ("20", "a"), ("30", "b")]), None);
+        assert_eq!(trimmed(&[("10", "a"), ("20", "a"), ("30", "a")]), None);
+        let overflow = format!("10@{}", u64::MAX);
+        assert_eq!(trimmed(&[(&overflow, "a"), ("20", "a"), ("30", "a")]), None);
+        assert!(
+            trimmed(&[(&overflow, "a"), ("20", "a"), ("30@7", "b")])
+                .expect("explicit restart")
+                .contains("#EXT-X-BYTERANGE:30@7\nb\n")
+        );
+    }
+
+    #[test]
+    fn trimming_counts_the_discontinuities_it_removes() {
+        let playlist = |header: &str| {
+            format!(
+                "#EXTM3U\n{header}#EXTINF:4,\na\n#EXT-X-DISCONTINUITY\n#EXTINF:4,\nb\n#EXT-X-DISCONTINUITY\n#EXTINF:4,\nc\n#EXT-X-ENDLIST\n"
+            )
+        };
+        for (header, sequence) in [("", 1), ("#EXT-X-DISCONTINUITY-SEQUENCE:7\n", 8)] {
+            let (trimmed, _) = trim_to(&playlist(header), 9.0).expect("trimmed");
+            assert_eq!(trimmed.matches("#EXT-X-DISCONTINUITY-SEQUENCE:").count(), 1);
+            assert!(trimmed.contains(&format!("#EXT-X-DISCONTINUITY-SEQUENCE:{sequence}\n")));
+            assert!(trimmed.contains("\n#EXT-X-DISCONTINUITY\n#EXTINF:4,\nc\n"));
+        }
     }
 }

@@ -17,6 +17,8 @@ const IDENTITY_FIELDS: [(&str, u16); 6] = [
     ("serial", STRING_SERIAL),
 ];
 const MAX_IDENTITY_FIELD_BYTES: usize = 255;
+const MIN_CONTROL_TIMEOUT: Duration = Duration::from_millis(1);
+pub(crate) const MAX_LIBUSB_TIMEOUT: Duration = Duration::from_millis(u32::MAX as u64);
 
 pub fn discover<B: UsbBackend>(
     backend: &mut B,
@@ -32,6 +34,7 @@ pub fn discover_with_vendor_ids<B: UsbBackend>(
     cancellation: &CancellationToken,
     additional_vendor_ids: &[u16],
 ) -> Result<Vec<AoapCandidate>> {
+    validate_control_timeout(control_timeout)?;
     let mut candidates = Vec::new();
     for device in backend.devices()? {
         check_cancelled(cancellation, "probing USB devices")?;
@@ -80,6 +83,7 @@ pub fn open_accessory<B: UsbBackend>(
     let accessory = match candidate.mode {
         AoapMode::Accessory => candidate.device.clone(),
         AoapMode::Normal { .. } => {
+            validate_control_timeout(timeouts.control)?;
             let mut handle = open_with_retry(
                 backend,
                 &candidate.device,
@@ -165,6 +169,7 @@ pub fn run_handshake<H: UsbHandle>(
     cancellation: &CancellationToken,
 ) -> Result<u16> {
     validate_identity(identity)?;
+    validate_control_timeout(timeout)?;
     check_cancelled(cancellation, "running AOAP handshake")?;
     let protocol = get_protocol(handle, timeout)?;
     if protocol < 1 {
@@ -234,6 +239,14 @@ fn validate_candidate(candidate: &AoapCandidate) -> Result<()> {
     }
 }
 
+pub(crate) fn validate_control_timeout(timeout: Duration) -> Result<()> {
+    if (MIN_CONTROL_TIMEOUT..=MAX_LIBUSB_TIMEOUT).contains(&timeout) {
+        Ok(())
+    } else {
+        Err(Error::InvalidControlTimeout { timeout })
+    }
+}
+
 fn validate_identity(identity: &AccessoryIdentity) -> Result<()> {
     let values = [
         identity.manufacturer.as_str(),
@@ -261,27 +274,33 @@ fn wait_for_accessory<B: UsbBackend>(
     cancellation: &CancellationToken,
 ) -> Result<UsbDeviceSnapshot> {
     let started = Instant::now();
+    let expired = || Error::ReenumerationTimeout {
+        topology: topology.clone(),
+        timeout: timeouts.reenumeration,
+    };
     loop {
         check_cancelled(cancellation, "waiting for Android accessory re-enumeration")?;
-        if let Some(device) = backend
+        let device = backend
             .devices()?
             .into_iter()
-            .find(|device| device.topology == *topology && device.is_accessory_mode())
-        {
-            return Ok(device);
-        }
+            .find(|device| device.topology == *topology && device.is_accessory_mode());
         let elapsed = started.elapsed();
+        if let Some(device) = device {
+            if timeouts.reenumeration.is_zero() || elapsed < timeouts.reenumeration {
+                return Ok(device);
+            }
+        }
         if elapsed >= timeouts.reenumeration {
-            return Err(Error::ReenumerationTimeout {
-                topology: topology.clone(),
-                timeout: timeouts.reenumeration,
-            });
+            return Err(expired());
         }
         backend.sleep(
             timeouts
                 .poll_interval
                 .min(timeouts.reenumeration.saturating_sub(elapsed)),
         );
+        if started.elapsed() >= timeouts.reenumeration {
+            return Err(expired());
+        }
     }
 }
 

@@ -1,9 +1,9 @@
 use std::{
     ffi::OsString,
     fmt, fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     net::{Ipv4Addr, Ipv6Addr},
-    os::unix::net::UnixDatagram,
+    os::unix::{fs::OpenOptionsExt, net::UnixDatagram},
     path::{Path, PathBuf},
     process::{self, Child, Command, Stdio},
     sync::{
@@ -299,8 +299,52 @@ pub struct AccessPointStatus {
 pub struct AccessPoint {
     config: AccessPointConfig,
     status: AccessPointStatus,
-    hostapd: Child,
-    dnsmasq: Child,
+    hostapd: Service,
+    dnsmasq: Service,
+}
+
+#[derive(Debug)]
+struct Service(Child);
+
+impl Service {
+    fn stop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct AddedAddress<'a> {
+    interface: &'a str,
+    address: String,
+    keep: bool,
+}
+
+impl<'a> AddedAddress<'a> {
+    fn add(interface: &'a str, address: Ipv4Addr) -> Result<Self> {
+        let address = format!("{address}/24");
+        run("ip", &["addr", "add", &address, "dev", interface])?;
+        Ok(Self {
+            interface,
+            address,
+            keep: false,
+        })
+    }
+}
+
+impl Drop for AddedAddress<'_> {
+    fn drop(&mut self) {
+        if !self.keep
+            && let Err(error) = run("ip", &["addr", "del", &self.address, "dev", self.interface])
+        {
+            tracing::warn!(%error, "removing the address of a failed access point failed");
+        }
+    }
 }
 
 impl AccessPoint {
@@ -311,23 +355,15 @@ impl AccessPoint {
         run("iw", &["reg", "set", &config.country])?;
         run("ip", &["link", "set", &config.interface, "down"])?;
         run("ip", &["addr", "flush", "dev", &config.interface])?;
-        run(
-            "ip",
-            &[
-                "addr",
-                "add",
-                &format!("{}/24", config.address),
-                "dev",
-                &config.interface,
-            ],
-        )?;
+        let interface = config.interface.clone();
+        let mut address = AddedAddress::add(&interface, config.address)?;
 
         let requested_band = config.band();
         let mut last_error = None;
         let mut started = None;
         for (channel, width) in start_attempts(&config) {
             config.channel = channel;
-            fs::write(config.hostapd_path(), render_hostapd(&config, width))
+            write_private(&config.hostapd_path(), &render_hostapd(&config, width))
                 .map_err(|error| Error::io_context("writing hostapd.conf", error))?;
             match spawn_hostapd(&config.hostapd_path()) {
                 Ok(child) => {
@@ -359,6 +395,7 @@ impl AccessPoint {
             .args(dnsmasq_args(&config.dnsmasq_path()))
             .stdin(Stdio::null())
             .spawn()
+            .map(Service)
             .map_err(|error| Error::io_context("starting dnsmasq", error))?;
 
         let status = AccessPointStatus {
@@ -377,6 +414,7 @@ impl AccessPoint {
             bssid = status.bssid,
             "wireless projection access point is up"
         );
+        address.keep = true;
         Ok(Self {
             config,
             status,
@@ -417,6 +455,7 @@ impl AccessPoint {
             ("dnsmasq", &mut self.dnsmasq),
         ] {
             if let Some(status) = child
+                .0
                 .try_wait()
                 .map_err(|error| Error::io_context("polling access point processes", error))?
             {
@@ -433,8 +472,7 @@ impl AccessPoint {
 impl Drop for AccessPoint {
     fn drop(&mut self) {
         for child in [&mut self.dnsmasq, &mut self.hostapd] {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.stop();
         }
         let _ = Command::new("ip")
             .args(["addr", "flush", "dev", &self.config.interface])
@@ -476,6 +514,7 @@ impl StationControl {
         let exchange = || -> std::io::Result<Vec<u8>> {
             let socket = UnixDatagram::bind(&client)?;
             socket.set_read_timeout(Some(HOSTAPD_CONTROL_TIMEOUT))?;
+            socket.set_write_timeout(Some(HOSTAPD_CONTROL_TIMEOUT))?;
             socket.connect(&self.socket)?;
             socket.send(command.as_bytes())?;
             let mut reply = [0_u8; 64];
@@ -719,14 +758,35 @@ fn detect_interface_in(sysfs_net: &Path) -> Option<String> {
     candidates.into_iter().next().map(|(_, name)| name)
 }
 
-fn spawn_hostapd(config_path: &Path) -> Result<Child> {
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    let staged = path.with_extension(format!("{}.tmp", process::id()));
+    match fs::remove_file(&staged) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let result = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)
+        .and_then(|mut file| file.write_all(contents.as_bytes()))
+        .and_then(|()| fs::rename(&staged, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    result
+}
+
+fn spawn_hostapd(config_path: &Path) -> Result<Service> {
     let mut child = Command::new("hostapd")
         .arg(config_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
+        .map(Service)
         .map_err(|error| Error::io_context("starting hostapd", error))?;
     let stdout = child
+        .0
         .stdout
         .take()
         .ok_or(Error::Protocol("hostapd stdout was not captured"))?;
@@ -750,14 +810,10 @@ fn spawn_hostapd(config_path: &Path) -> Result<Child> {
         .map_err(|error| Error::io_context("spawning the hostapd log reader", error))?;
     match ready.recv_timeout(HOSTAPD_START_TIMEOUT) {
         Ok(true) => Ok(child),
-        outcome => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(Error::AccessPointStart(match outcome {
-                Ok(_) => "hostapd could not enable the access point",
-                Err(_) => "hostapd did not report AP-ENABLED in time",
-            }))
-        }
+        outcome => Err(Error::AccessPointStart(match outcome {
+            Ok(_) => "hostapd could not enable the access point",
+            Err(_) => "hostapd did not report AP-ENABLED in time",
+        })),
     }
 }
 
@@ -1086,5 +1142,109 @@ mod tests {
                 OsString::from("--conf-file=/run/prelude/wireless/dnsmasq.conf"),
             ]
         );
+    }
+
+    const FAKE_DIRECTORY: &str = "PRELUDE_FAKE_ACCESS_POINT";
+
+    fn write_script(directory: &Path, name: &str, body: &str) {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(directory.join(name))
+            .and_then(|mut file| write!(file, "#!/bin/sh\n{body}\n"))
+            .expect("fake helper");
+    }
+
+    #[test]
+    fn failed_start_in_a_fake_environment() {
+        let Some(directory) = std::env::var_os(FAKE_DIRECTORY).map(PathBuf::from) else {
+            return;
+        };
+        AccessPoint::start(AccessPointConfig {
+            interface: "prelude-none".into(),
+            run_dir: directory.join("run"),
+            ..config()
+        })
+        .expect_err("the fake environment cannot host a network");
+        for service in ["hostapd", "dnsmasq"] {
+            if let Ok(pid) = fs::read_to_string(directory.join(format!("{service}.pid"))) {
+                let alive = Command::new("kill")
+                    .args(["-0", pid.trim()])
+                    .stderr(Stdio::null())
+                    .status()
+                    .expect("kill");
+                assert!(!alive.success(), "{service} survived the failed start");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_start_stops_its_services_and_removes_only_its_address() {
+        let service = |name: &str| {
+            format!("echo $$ > \"${FAKE_DIRECTORY}/{name}.pid\"\necho AP-ENABLED\nexec sleep 60")
+        };
+        for (address_add, dnsmasq, removed) in [
+            ("exit 1", Some(service("dnsmasq")), false),
+            ("exit 0", None, true),
+            ("exit 0", Some(service("dnsmasq")), true),
+        ] {
+            let fake = tempfile::tempdir().expect("fake helpers");
+            write_script(fake.path(), "iw", "exit 0");
+            write_script(
+                fake.path(),
+                "ip",
+                &format!(
+                    "echo \"$@\" >> \"${FAKE_DIRECTORY}/ip.log\"\n[ \"$1 $2\" = 'addr add' ] && {address_add}\nexit 0"
+                ),
+            );
+            write_script(fake.path(), "hostapd", &service("hostapd"));
+            if let Some(dnsmasq) = &dnsmasq {
+                write_script(fake.path(), "dnsmasq", dnsmasq);
+            }
+            let output = Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "access_point::tests::failed_start_in_a_fake_environment",
+                ])
+                .env(FAKE_DIRECTORY, fake.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", fake.path().display()))
+                .output()
+                .expect("isolated start");
+            assert!(output.status.success(), "{output:?}");
+            let log = fs::read_to_string(fake.path().join("ip.log")).expect("ip log");
+            assert_eq!(
+                log.contains("addr del 10.47.0.1/24 dev prelude-none"),
+                removed,
+                "{log}"
+            );
+            assert_eq!(log.matches("addr flush").count(), 1, "{log}");
+            assert_eq!(fake.path().join("hostapd.pid").exists(), removed);
+        }
+    }
+
+    #[test]
+    fn hostapd_configuration_is_replaced_privately() {
+        use std::{io::Read, os::unix::fs::PermissionsExt};
+
+        let directory = tempfile::tempdir().expect("run directory");
+        let path = directory.path().join("hostapd.conf");
+        let mode = || {
+            fs::metadata(&path)
+                .expect("configuration")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        write_private(&path, "first").expect("new file");
+        assert_eq!(mode(), 0o600);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("loose mode");
+        let mut reader = fs::File::open(&path).expect("old reader");
+        write_private(&path, "second").expect("replacement");
+        assert_eq!(mode(), 0o600);
+        assert_eq!(fs::read_to_string(&path).expect("new contents"), "second");
+        let mut old = String::new();
+        reader.read_to_string(&mut old).expect("old contents");
+        assert_eq!(old, "first");
     }
 }

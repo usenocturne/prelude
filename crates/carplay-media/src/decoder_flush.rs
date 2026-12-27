@@ -497,7 +497,10 @@ fn skip_scaling_list(bits: &mut BitReader<'_>, size: u32) -> Option<()> {
     let mut next = 8_i32;
     for _ in 0..size {
         if next != 0 {
-            next = (last + bits.signed_golomb()?).rem_euclid(256);
+            let delta = bits
+                .signed_golomb()
+                .filter(|delta| (-128..=127).contains(delta))?;
+            next = (last + delta).rem_euclid(256);
         }
         if next != 0 {
             last = next;
@@ -1218,5 +1221,22 @@ mod tests {
         let mut later_key_frame = frame_of(&[apple_slice(0x25, 2, 0, 0, 5)]);
         assert_eq!(flush.prepare(&mut later_key_frame), None);
         assert_eq!(order_of(&later_key_frame, APPLE_SEQUENCE), 5);
+    }
+
+    #[test]
+    fn scaling_list_deltas_stay_inside_the_signed_byte_range() {
+        let list = |delta: i64| {
+            let code = if delta > 0 { 2 * delta - 1 } else { -2 * delta } as u64 + 1;
+            let zeros = code.ilog2();
+            let bits = u128::from(code) << (127 - 2 * zeros);
+            let bytes = bits.to_be_bytes();
+            skip_scaling_list(&mut BitReader::new(&bytes), 1)
+        };
+        for delta in [-128, -1, 0, 127] {
+            assert!(list(delta).is_some(), "{delta}");
+        }
+        for delta in [-129, 128, i64::from(i32::MAX)] {
+            assert!(list(delta).is_none(), "{delta}");
+        }
     }
 }

@@ -13,8 +13,8 @@ pub enum Error {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("failed to parse configuration: {0}")]
-    ConfigParse(#[from] toml::de::Error),
+    #[error("failed to parse configuration at line {line}: {reason}")]
+    ConfigParse { line: usize, reason: &'static str },
     #[error("failed to update daemon heartbeat {path}: {source}")]
     Heartbeat {
         path: PathBuf,

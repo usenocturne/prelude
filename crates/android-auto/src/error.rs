@@ -25,6 +25,8 @@ pub enum Error {
     MalformedProtocolResponse { actual: usize },
     #[error("AOAP protocol version {0} is unsupported")]
     UnsupportedProtocol(u16),
+    #[error("USB control timeout {timeout:?} is outside 1..=4294967295 ms")]
+    InvalidControlTimeout { timeout: Duration },
     #[error("AOAP identity field {field} is invalid")]
     InvalidIdentity { field: &'static str },
     #[error("USB device has no stable physical port path")]

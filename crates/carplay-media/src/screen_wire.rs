@@ -178,18 +178,7 @@ impl ScreenWireDecoder {
                 state: self.state.as_str(),
             });
         }
-        let total = self
-            .buffer
-            .len()
-            .checked_add(bytes.len())
-            .ok_or_else(|| Error::InvalidVideo("screen buffer length overflow".to_owned()))?;
-        if total > self.limits.maximum_buffer_bytes {
-            return self.fail(Error::InvalidVideo(
-                "screen buffer exceeds configured maximum".to_owned(),
-            ));
-        }
-        self.buffer.extend_from_slice(bytes);
-        let result = self.decode_buffered();
+        let result = self.consume(bytes);
         if result.is_err() {
             self.state = ScreenWireState::Failed;
             self.key.zeroize();
@@ -198,6 +187,51 @@ impl ScreenWireDecoder {
             self.configuration = None;
         }
         result
+    }
+
+    fn consume(&mut self, mut bytes: &[u8]) -> Result<Vec<ScreenWireEvent>> {
+        let mut events = Vec::new();
+        while !bytes.is_empty() {
+            let wanted = match self.message_length()? {
+                Some(length) => length,
+                None => AIRPLAY_SCREEN_HEADER_LENGTH,
+            };
+            let taken = bytes.len().min(wanted - self.buffer.len());
+            let (chunk, rest) = bytes.split_at(taken);
+            self.buffer.extend_from_slice(chunk);
+            bytes = rest;
+            if self.message_length()? == Some(self.buffer.len()) {
+                let mut header = [0; AIRPLAY_SCREEN_HEADER_LENGTH];
+                header.copy_from_slice(&self.buffer[..AIRPLAY_SCREEN_HEADER_LENGTH]);
+                let message = std::mem::take(&mut self.buffer);
+                events
+                    .push(self.decode_message(&header, &message[AIRPLAY_SCREEN_HEADER_LENGTH..])?);
+                self.buffer = message;
+                self.buffer.clear();
+            }
+        }
+        Ok(events)
+    }
+
+    fn message_length(&self) -> Result<Option<usize>> {
+        if self.buffer.len() < AIRPLAY_SCREEN_HEADER_LENGTH {
+            return Ok(None);
+        }
+        let body_length = u32::from_le_bytes(
+            self.buffer[..4]
+                .try_into()
+                .map_err(|_| Error::InvalidVideo("screen body length is truncated".to_owned()))?,
+        ) as usize;
+        if body_length > self.limits.maximum_body_bytes {
+            return Err(Error::InvalidVideo(format!(
+                "screen body is {body_length} bytes; maximum is {}",
+                self.limits.maximum_body_bytes
+            )));
+        }
+        AIRPLAY_SCREEN_HEADER_LENGTH
+            .checked_add(body_length)
+            .map(Some)
+            .ok_or_else(|| Error::InvalidVideo("screen message length overflow".to_owned()))
     }
 
     pub fn teardown(&mut self) -> Option<ScreenWireEvent> {
@@ -210,38 +244,6 @@ impl ScreenWireDecoder {
         self.key.zeroize();
         self.state = ScreenWireState::Stopped;
         Some(ScreenWireEvent::Teardown)
-    }
-
-    fn decode_buffered(&mut self) -> Result<Vec<ScreenWireEvent>> {
-        let mut events = Vec::new();
-        loop {
-            if self.buffer.len() < AIRPLAY_SCREEN_HEADER_LENGTH {
-                break;
-            }
-            let body_length =
-                u32::from_le_bytes(self.buffer[..4].try_into().map_err(|_| {
-                    Error::InvalidVideo("screen body length is truncated".to_owned())
-                })?) as usize;
-            if body_length > self.limits.maximum_body_bytes {
-                return Err(Error::InvalidVideo(format!(
-                    "screen body is {body_length} bytes; maximum is {}",
-                    self.limits.maximum_body_bytes
-                )));
-            }
-            let message_length = AIRPLAY_SCREEN_HEADER_LENGTH
-                .checked_add(body_length)
-                .ok_or_else(|| Error::InvalidVideo("screen message length overflow".to_owned()))?;
-            if self.buffer.len() < message_length {
-                break;
-            }
-            let mut header = [0; AIRPLAY_SCREEN_HEADER_LENGTH];
-            header.copy_from_slice(&self.buffer[..AIRPLAY_SCREEN_HEADER_LENGTH]);
-            let body = self.buffer[AIRPLAY_SCREEN_HEADER_LENGTH..message_length].to_vec();
-            let event = self.decode_message(&header, &body)?;
-            events.push(event);
-            self.buffer.drain(..message_length);
-        }
-        Ok(events)
     }
 
     fn decode_message(
@@ -295,15 +297,6 @@ impl ScreenWireDecoder {
             })),
         }
     }
-
-    fn fail<T>(&mut self, error: Error) -> Result<T> {
-        self.state = ScreenWireState::Failed;
-        self.key.zeroize();
-        self.buffer.zeroize();
-        self.buffer.clear();
-        self.configuration = None;
-        Err(error)
-    }
 }
 
 pub fn detect_video_configuration(payload: &[u8]) -> Result<VideoCodecConfiguration> {
@@ -346,7 +339,7 @@ fn looks_like_avcc(record: &[u8]) -> bool {
         return false;
     }
     let sps_length = usize::from(u16::from_be_bytes([record[6], record[7]]));
-    8 + sps_length <= record.len() && record[8] & 0x1f == 7
+    sps_length > 0 && 8 + sps_length <= record.len() && record[8] & 0x1f == 7
 }
 
 fn looks_like_hvcc(record: &[u8]) -> bool {
@@ -569,5 +562,49 @@ mod tests {
         assert_eq!(decoder.teardown(), Some(ScreenWireEvent::Teardown));
         assert_eq!(decoder.teardown(), None);
         assert!(matches!(decoder.push(&[]), Err(Error::NotReady { .. })));
+    }
+
+    #[test]
+    fn a_read_may_finish_one_record_and_start_the_next() {
+        let first = message(0x7f, &[0xaa; 64]);
+        let second = message(0x7e, &[]);
+        let limits = ScreenWireLimits {
+            maximum_body_bytes: 64,
+            maximum_buffer_bytes: 64 + AIRPLAY_SCREEN_HEADER_LENGTH,
+            maximum_nal_units: 16,
+        };
+        let stream = [first.as_slice(), second.as_slice()].concat();
+        for split in 0..=stream.len() {
+            let mut decoder = ScreenWireDecoder::new(KEY, limits).expect("decoder");
+            let mut events = decoder.push(&stream[..split]).expect("first read");
+            events.extend(decoder.push(&stream[split..]).expect("second read"));
+            assert_eq!(events.len(), 2, "split at {split}");
+            assert_eq!(decoder.buffered_len(), 0);
+        }
+        let oversized = message(0x7f, &[0; 65]);
+        let mut decoder = ScreenWireDecoder::new(KEY, limits).expect("decoder");
+        assert!(
+            decoder
+                .push(&oversized[..AIRPLAY_SCREEN_HEADER_LENGTH])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_avcc_record_needs_a_complete_first_sequence_parameter_set() {
+        let boxed = |record: &[u8]| {
+            let mut payload = ((record.len() + 8) as u32).to_be_bytes().to_vec();
+            payload.extend_from_slice(b"avcC");
+            payload.extend_from_slice(record);
+            payload
+        };
+        let record = |length: u8, sps: &[u8]| {
+            let mut record = vec![1, 0x64, 0, 0x28, 0xff, 0xe1, 0, length];
+            record.extend_from_slice(sps);
+            boxed(&record)
+        };
+        assert!(detect_video_configuration(&record(0, &[0x67])).is_err());
+        assert!(detect_video_configuration(&record(4, &[0x67, 0x64])).is_err());
+        assert!(detect_video_configuration(&record(1, &[0x67])).is_ok());
     }
 }

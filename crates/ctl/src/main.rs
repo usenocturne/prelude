@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use platform_superbird::{
     AudioRoutePreference, HeartbeatStamp, HeartbeatStampError, HostBootOutcome, Max20332Error,
-    Max20332RegisterSnapshot, PlatformPaths, ProcessRoleCommand, UsbRole, UsbRoleManager,
-    UsbRoleTransaction, apply_initial_backlight, apply_manual_backlight,
+    Max20332RegisterSnapshot, PlatformPaths, ProcessRoleCommand, RoleCommand, UsbRole,
+    UsbRoleManager, UsbRoleTransaction, apply_initial_backlight, apply_manual_backlight,
     process_output_with_timeout,
 };
 #[cfg(target_os = "linux")]
@@ -133,6 +133,7 @@ enum AudioRouteChoice {
 #[derive(Debug, Serialize)]
 struct AudioRouteReport {
     requested: &'static str,
+    controlled_by: &'static str,
     runtime: Probe<AudioRuntimeSnapshot>,
 }
 
@@ -238,10 +239,13 @@ fn run(arguments: Arguments) -> Result<()> {
         Command::HostTrial { timeout } => {
             let transaction = manager.begin_transaction()?;
             let timeout = Duration::from_secs(timeout);
-            let result = transaction
-                .prepare_host_trial(timeout)
-                .map_err(anyhow::Error::from)
-                .and_then(|()| reset_health_failures(&paths))
+            if let Err(error) = transaction.prepare_host_trial(timeout) {
+                if transaction.recovery_begun() {
+                    return restore_device_recovery(&paths, &transaction, error.into());
+                }
+                return Err(error.into());
+            }
+            let result = reset_health_failures(&paths)
                 .and_then(|()| stop_recovery_gadget())
                 .and_then(|()| prepare_usb_data_path(&paths, &transaction))
                 .and_then(|()| transaction.host_trial(timeout).map_err(Into::into));
@@ -290,12 +294,22 @@ fn run(arguments: Arguments) -> Result<()> {
         }
         Command::HostConfirm => {
             let transaction = manager.begin_transaction()?;
+            if manager.persistent_host_confirmed()
+                && !transaction.recovery_required()
+                && manager.current()? == UsbRole::Host
+            {
+                println!("persistent USB host mode is already confirmed");
+                return Ok(());
+            }
             let report = doctor(&paths, &manager);
             if !report.ready_for_confirmation {
                 bail!("host confirmation refused because one or more health gates failed");
             }
             if let Err(error) = transaction.confirm_host() {
-                return restore_device_recovery(&paths, &transaction, error.into());
+                if transaction.recovery_begun() {
+                    return restore_device_recovery(&paths, &transaction, error.into());
+                }
+                return Err(error.into());
             }
             println!("persistent USB host mode confirmed");
             Ok(())
@@ -511,15 +525,13 @@ fn audio_route(command: AudioRouteCommand, path: &Path) -> Result<()> {
                 Path::new(AUDIO_RUNTIME_STATUS_PATH),
                 &platform_paths.daemon_heartbeat,
             );
-            let report = match preference {
-                Some(AudioRoutePreference::UsbDac) => AudioRouteReport {
-                    requested: "usb_dac",
-                    runtime,
+            let report = AudioRouteReport {
+                requested: match preference {
+                    Some(AudioRoutePreference::UsbDac) => "usb_dac",
+                    None => "default_config",
                 },
-                None => AudioRouteReport {
-                    requested: "default_config",
-                    runtime,
-                },
+                controlled_by: "phone_audio_setting",
+                runtime,
             };
             if json {
                 println!("{}", serde_json::to_string(&report)?);
@@ -534,7 +546,7 @@ fn audio_route(command: AudioRouteCommand, path: &Path) -> Result<()> {
             };
             preference.save(path)?;
             println!(
-                "audio route saved; restart preluded.service to apply it to the next CarPlay session"
+                "USB DAC request saved; the Phone audio setting, or its preluded.toml default, still decides where audio plays"
             );
             Ok(())
         }
@@ -776,7 +788,8 @@ fn doctor(paths: &PlatformPaths, manager: &UsbRoleManager<ProcessRoleCommand>) -
         && recovery_access.is_ready()
         && phone_authentication_ready
         && daemon_heartbeat.is_ready()
-        && !next_boot_host_trial_pending;
+        && !next_boot_host_trial_pending
+        && trial_awaits_confirmation(manager);
     DoctorReport {
         usb_role,
         usb_switch,
@@ -795,6 +808,10 @@ fn doctor(paths: &PlatformPaths, manager: &UsbRoleManager<ProcessRoleCommand>) -
         platform_healthy,
         ready_for_confirmation,
     }
+}
+
+fn trial_awaits_confirmation<R: RoleCommand>(manager: &UsbRoleManager<R>) -> bool {
+    manager.recovery_armed() && matches!(manager.automatic_revert_pending(), Ok(true))
 }
 
 fn probe_audio_runtime(status_path: &Path, heartbeat_path: &Path) -> Probe<AudioRuntimeSnapshot> {
@@ -1485,9 +1502,33 @@ fn export_diagnostics(source: &Path, output: &Path) -> Result<()> {
     if output.exists() {
         bail!("output path {} already exists", output.display());
     }
+    if resolve_new_path(output)?.starts_with(source.canonicalize()?) {
+        bail!(
+            "output path {} is inside the diagnostic directory",
+            output.display()
+        );
+    }
     copy_directory(source, output)?;
     println!("diagnostics exported to {}", output.display());
     Ok(())
+}
+
+fn resolve_new_path(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    let mut existing = absolute.as_path();
+    while fs::symlink_metadata(existing).is_err() {
+        let Some(name) = existing.file_name() else {
+            bail!("output path {} cannot be resolved", path.display());
+        };
+        missing.push(name);
+        existing = existing
+            .parent()
+            .context("output path has no existing ancestor")?;
+    }
+    let mut resolved = existing.canonicalize()?;
+    resolved.extend(missing.into_iter().rev());
+    Ok(resolved)
 }
 
 fn copy_directory(source: &Path, output: &Path) -> Result<()> {
@@ -1520,6 +1561,8 @@ fn hex_string(bytes: &[u8]) -> String {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::os::unix::fs::PermissionsExt;
+
+    use platform_superbird::UsbRoleError;
 
     use super::*;
 
@@ -2215,5 +2258,115 @@ mod tests {
             probe_audio_runtime(&status, &heartbeat),
             Probe::Error(_)
         ));
+    }
+
+    #[derive(Debug)]
+    struct RecordingHelper {
+        calls: std::cell::Cell<usize>,
+        revert_scheduled: bool,
+    }
+
+    impl RoleCommand for RecordingHelper {
+        fn run(&self, _arguments: &[String]) -> Result<(), UsbRoleError> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(())
+        }
+
+        fn revert_scheduled(&self) -> Result<bool, UsbRoleError> {
+            Ok(self.revert_scheduled)
+        }
+    }
+
+    fn role_fixture(directory: &Path, role: &str) -> PlatformPaths {
+        let state = directory.join("state");
+        fs::create_dir_all(&state).expect("state directory");
+        fs::write(directory.join("role"), role).expect("role");
+        PlatformPaths {
+            usb_role: directory.join("role"),
+            persistent_host: state.join("persistent-host-enabled"),
+            next_boot_host_trial: state.join("host-trial-next-boot"),
+            recovery_required: state.join("device-recovery-required"),
+            operation_lock: state.join("usb-role.lock"),
+            upstream_boot_role: state.join("upstream-boot-role"),
+            ..PlatformPaths::default()
+        }
+    }
+
+    #[test]
+    fn a_refused_trial_leaves_confirmed_and_queued_state_alone() {
+        for (role, marker) in [
+            ("host\n", "persistent-host-enabled"),
+            ("device\n", "host-trial-next-boot"),
+        ] {
+            let directory = tempfile::tempdir().expect("state fixture");
+            let paths = role_fixture(directory.path(), role);
+            let marker = directory.path().join("state").join(marker);
+            fs::write(&marker, b"confirmed\n").expect("marker");
+            let manager = UsbRoleManager::new(
+                paths.clone(),
+                RecordingHelper {
+                    calls: std::cell::Cell::new(0),
+                    revert_scheduled: false,
+                },
+            );
+            let transaction = manager.begin_transaction().expect("transaction");
+            transaction
+                .prepare_host_trial(Duration::from_secs(300))
+                .expect_err("refused trial");
+            assert!(!transaction.recovery_begun());
+            assert!(marker.exists());
+            assert!(!paths.recovery_required.exists());
+        }
+    }
+
+    #[test]
+    fn confirmation_needs_an_armed_marker_and_a_live_revert() {
+        for (marker, revert_scheduled, expected) in [
+            (Some("required\n"), true, true),
+            (Some("required\n"), false, false),
+            (Some("requ"), true, false),
+            (None, true, false),
+        ] {
+            let directory = tempfile::tempdir().expect("state fixture");
+            let paths = role_fixture(directory.path(), "host\n");
+            if let Some(marker) = marker {
+                fs::write(&paths.recovery_required, marker).expect("marker");
+            }
+            let manager = UsbRoleManager::new(
+                paths,
+                RecordingHelper {
+                    calls: std::cell::Cell::new(0),
+                    revert_scheduled,
+                },
+            );
+            assert_eq!(trial_awaits_confirmation(&manager), expected);
+        }
+    }
+
+    #[test]
+    fn diagnostics_cannot_be_exported_into_themselves() {
+        let directory = tempfile::tempdir().expect("export fixture");
+        let source = directory.path().join("diagnostics");
+        fs::create_dir_all(source.join("nested")).expect("source");
+        fs::write(source.join("nested/report"), b"report").expect("report");
+        std::os::unix::fs::symlink(&source, directory.path().join("alias")).expect("alias");
+        std::os::unix::fs::symlink("/dev/null", source.join("link")).expect("link");
+        for output in [
+            source.join("export"),
+            source.join("nested/deeper/export"),
+            directory.path().join("alias/export"),
+            directory.path().join("missing/../diagnostics/export"),
+        ] {
+            assert!(export_diagnostics(&source, &output).is_err(), "{output:?}");
+            assert!(!output.exists());
+        }
+        let output = directory.path().join("exports/first");
+        export_diagnostics(&source, &output).expect("export");
+        assert_eq!(
+            fs::read(output.join("nested/report")).expect("copied report"),
+            b"report"
+        );
+        assert!(!output.join("link").exists());
+        assert!(export_diagnostics(&source, &output).is_err());
     }
 }

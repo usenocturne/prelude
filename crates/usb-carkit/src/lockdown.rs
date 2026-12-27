@@ -95,6 +95,19 @@ impl<B: BulkTransport> Write for LockdownWire<B> {
     }
 }
 
+trait DeadlineWire: Read + Write {
+    fn set_deadline(&mut self, deadline: Option<Instant>);
+}
+
+impl<B: BulkTransport> DeadlineWire for LockdownWire<B> {
+    fn set_deadline(&mut self, deadline: Option<Instant>) {
+        match self {
+            Self::Plain(stream) => stream.set_deadline(deadline),
+            Self::Tls(stream) => stream.get_mut().set_deadline(deadline),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LockdownSession<B: BulkTransport> {
     wire: LockdownWire<B>,
@@ -256,7 +269,7 @@ fn start_service<B: BulkTransport>(
     }
 }
 
-fn pair_device<S: Read + Write>(
+fn pair_device<S: DeadlineWire>(
     wire: &mut S,
     device: &str,
     store: &PairRecordStore,
@@ -281,19 +294,35 @@ fn pair_device<S: Read + Write>(
     let pairing = generate_pair_record(&device_public_key, wifi_mac_address, system_buid)?;
     cancellation.check("generating first-time pairing credentials")?;
 
-    let pair_request = pairing_request(&pairing);
-    let mut exchange = WirePairingExchange {
-        wire,
-        request: &pair_request,
-        io_timeout,
-        started: Instant::now(),
-        cancellation,
-    };
-    let response = wait_for_pairing_approval(&mut exchange, policy)?;
+    let response = request_pairing(wire, &pairing, io_timeout, policy, cancellation)?;
     persist_approved_pairing(device, store, pairing, &response)
 }
 
-fn repair_pairing<S: Read + Write>(
+fn request_pairing<S: DeadlineWire>(
+    wire: &mut S,
+    pairing: &PairRecord,
+    io_timeout: Duration,
+    policy: FirstTimePairingPolicy,
+    cancellation: &CancellationToken,
+) -> Result<Dictionary> {
+    let request = pairing_request(pairing);
+    let started = Instant::now();
+    wire.set_deadline(started.checked_add(policy.dialog_timeout));
+    let result = wait_for_pairing_approval(
+        &mut WirePairingExchange {
+            wire: &mut *wire,
+            request: &request,
+            io_timeout,
+            started,
+            cancellation,
+        },
+        policy,
+    );
+    wire.set_deadline(None);
+    result
+}
+
+fn repair_pairing<S: DeadlineWire>(
     wire: &mut S,
     device: &str,
     store: &PairRecordStore,
@@ -303,15 +332,7 @@ fn repair_pairing<S: Read + Write>(
     cancellation: &CancellationToken,
 ) -> Result<PairRecord> {
     cancellation.check("repairing stale Lockdown pairing")?;
-    let pair_request = pairing_request(&pairing);
-    let mut exchange = WirePairingExchange {
-        wire,
-        request: &pair_request,
-        io_timeout,
-        started: Instant::now(),
-        cancellation,
-    };
-    let response = wait_for_pairing_approval(&mut exchange, policy)?;
+    let response = request_pairing(wire, &pairing, io_timeout, policy, cancellation)?;
     persist_approved_pairing(device, store, pairing, &response)
 }
 
@@ -400,13 +421,22 @@ fn wait_for_pairing_approval(
     exchange: &mut impl PairingExchange,
     policy: FirstTimePairingPolicy,
 ) -> Result<Dictionary> {
+    let expired = || Error::PairingDialogTimeout {
+        timeout: policy.dialog_timeout,
+    };
     loop {
         if exchange.is_cancelled() {
             return Err(Error::Cancelled {
                 operation: "waiting for iPhone trust approval",
             });
         }
+        if exchange.elapsed() >= policy.dialog_timeout {
+            return Err(expired());
+        }
         match exchange.attempt() {
+            Ok(_) | Err(Error::Timeout { .. }) if exchange.elapsed() >= policy.dialog_timeout => {
+                return Err(expired());
+            }
             Ok(response) => return Ok(response),
             Err(Error::LockdownRejected { reason, .. })
                 if reason == "PairingDialogResponsePending" || reason == "PasswordProtected" =>
@@ -415,9 +445,7 @@ fn wait_for_pairing_approval(
                     .dialog_timeout
                     .checked_sub(exchange.elapsed())
                     .filter(|remaining| !remaining.is_zero())
-                    .ok_or(Error::PairingDialogTimeout {
-                        timeout: policy.dialog_timeout,
-                    })?;
+                    .ok_or_else(expired)?;
                 exchange.sleep(policy.retry_interval.min(remaining))?;
             }
             Err(Error::LockdownRejected { reason, .. }) if reason == "UserDeniedPairing" => {
@@ -479,6 +507,14 @@ fn validate_response(response: Value, request_name: &'static str) -> Result<Dict
     if response.get("Request").and_then(Value::as_string) != Some(request_name) {
         return Err(Error::InvalidLockdown(format!(
             "{request_name} response has a mismatched Request"
+        )));
+    }
+    if ["Error", "Result"]
+        .into_iter()
+        .any(|field| matches!(response.get(field), Some(value) if value.as_string().is_none()))
+    {
+        return Err(Error::InvalidLockdown(format!(
+            "{request_name} response has a malformed status"
         )));
     }
     if let Some(reason) = response.get("Error").and_then(Value::as_string) {
@@ -965,7 +1001,7 @@ mod tests {
         ]);
         let mut wire = ScriptedWire {
             reads: Cursor::new(response),
-            writes: Vec::new(),
+            ..ScriptedWire::default()
         };
         let temporary = tempfile::tempdir().expect("temporary directory");
         let store = PairRecordStore::new(temporary.path().join("lockdown"));
@@ -1004,9 +1040,17 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
     struct ScriptedWire {
         reads: Cursor<Vec<u8>>,
         writes: Vec<u8>,
+        deadlines: Vec<Option<Instant>>,
+    }
+
+    impl DeadlineWire for ScriptedWire {
+        fn set_deadline(&mut self, deadline: Option<Instant>) {
+            self.deadlines.push(deadline);
+        }
     }
 
     impl Read for ScriptedWire {
@@ -1084,7 +1128,7 @@ mod tests {
         .concat();
         let mut wire = ScriptedWire {
             reads: Cursor::new(responses),
-            writes: Vec::new(),
+            ..ScriptedWire::default()
         };
         let temporary = tempfile::tempdir().expect("temporary directory");
         let directory = temporary.path().join("lockdown");
@@ -1132,5 +1176,101 @@ mod tests {
             .expect("pair record");
         assert!(!pair_record.contains_key("RootPrivateKey"));
         assert!(!pair_record.contains_key("HostPrivateKey"));
+    }
+
+    fn stored_pair_record() -> PairRecord {
+        let mut bytes = Vec::new();
+        let data = |value: &[u8]| Value::Data(value.to_vec());
+        Value::Dictionary(Dictionary::from_iter([
+            ("HostID", Value::String("host-id".to_owned())),
+            ("SystemBUID", Value::String("system-buid".to_owned())),
+            ("HostCertificate", data(b"host-certificate")),
+            ("HostPrivateKey", data(b"host-private-key")),
+            ("DeviceCertificate", data(b"device-certificate")),
+            ("RootCertificate", data(b"root-certificate")),
+            ("RootPrivateKey", data(b"root-private-key")),
+        ]))
+        .to_writer_xml(&mut bytes)
+        .expect("pair record plist");
+        PairRecord::parse(&bytes).expect("pair record")
+    }
+
+    #[test]
+    fn malformed_status_fields_never_persist_credentials() {
+        for (field, accepted) in [("Error", false), ("Result", false), ("Status", true)] {
+            let mut wire = ScriptedWire {
+                reads: Cursor::new(framed_response([
+                    ("Request", Value::String("Pair".to_owned())),
+                    (field, Value::Boolean(true)),
+                ])),
+                ..ScriptedWire::default()
+            };
+            let temporary = tempfile::tempdir().expect("temporary directory");
+            let store = PairRecordStore::new(temporary.path().join("lockdown"));
+            let result = repair_pairing(
+                &mut wire,
+                "device-id",
+                &store,
+                stored_pair_record(),
+                Duration::from_millis(10),
+                pairing_policy(),
+                &CancellationToken::default(),
+            );
+            assert_eq!(result.is_ok(), accepted, "{field}");
+            assert_eq!(store.directory().exists(), accepted, "{field}");
+            assert!(matches!(wire.deadlines[..], [Some(_), None]));
+        }
+    }
+
+    #[test]
+    fn approval_after_the_pairing_deadline_is_not_consumed() {
+        #[derive(Debug, Default)]
+        struct SlowExchange {
+            attempt_time: Duration,
+            elapsed: Duration,
+            attempts: usize,
+        }
+
+        impl PairingExchange for SlowExchange {
+            fn attempt(&mut self) -> Result<Dictionary> {
+                self.attempts += 1;
+                self.elapsed += self.attempt_time;
+                if self.attempts < 3 {
+                    rejected("PairingDialogResponsePending")
+                } else {
+                    Ok(Dictionary::new())
+                }
+            }
+
+            fn elapsed(&self) -> Duration {
+                self.elapsed
+            }
+
+            fn sleep(&mut self, duration: Duration) -> Result<()> {
+                self.elapsed += duration;
+                Ok(())
+            }
+        }
+
+        for (dialog_timeout, attempt_time, attempts) in [
+            (Duration::from_secs(2), Duration::ZERO, 2),
+            (Duration::from_millis(3_400), Duration::from_millis(500), 3),
+        ] {
+            let mut exchange = SlowExchange {
+                attempt_time,
+                ..SlowExchange::default()
+            };
+            assert!(matches!(
+                wait_for_pairing_approval(
+                    &mut exchange,
+                    FirstTimePairingPolicy {
+                        dialog_timeout,
+                        ..pairing_policy()
+                    },
+                ),
+                Err(Error::PairingDialogTimeout { .. })
+            ));
+            assert_eq!(exchange.attempts, attempts);
+        }
     }
 }

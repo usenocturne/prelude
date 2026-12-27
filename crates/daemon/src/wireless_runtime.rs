@@ -1,21 +1,19 @@
 use std::{
     collections::{HashMap, HashSet},
-    fmt,
-    fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    fmt, fs,
+    io::{self, Read},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::RecvTimeoutError,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use platform_superbird::{AccessoryIdentitySource, SuperbirdIdentitySource};
+use platform_superbird::{AccessoryIdentitySource, SuperbirdIdentitySource, write_private_file};
 use prelude_bluetooth_sco::ScoListener;
 use prelude_wireless::{
     access_point::{self, AccessPoint, AccessPointConfig, ChannelWidth, StationControl},
@@ -31,6 +29,10 @@ use crate::{
     hands_free::HandsFree,
     known_phones::{self, KnownPhone},
     load_last_display_platform,
+    wireless_phones::{
+        BootstrapLedger, EndedPhone, UsbGate, UserAction, UserActions, WirelessPhone,
+        WirelessPhones,
+    },
 };
 
 const SUPERVISOR_POLL: Duration = Duration::from_millis(100);
@@ -42,7 +44,7 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(20);
 const MINIMUM_PAGE_GAP: Duration = Duration::from_secs(5);
 const HAND_BACK_FOCUS: Duration = Duration::from_secs(20);
-const FOCUS_WINDOW: Duration = Duration::from_secs(60);
+pub(crate) const FOCUS_WINDOW: Duration = Duration::from_secs(60);
 const ACCESS_POINT_WAIT: Duration = Duration::from_secs(20);
 const RFCOMM_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const PROJECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -81,176 +83,8 @@ impl fmt::Debug for AccessPointInfo {
 
 pub(crate) type SharedAccessPoint = Arc<RwLock<Option<AccessPointInfo>>>;
 
-#[derive(Debug)]
-struct PhoneSlot<T> {
-    connection: Mutex<Option<T>>,
-    in_use: Arc<AtomicBool>,
-    ended_by_phone: Arc<AtomicBool>,
-}
-
-pub struct WirelessPhone<T> {
-    id: u64,
-    peer: String,
-    slot: Arc<PhoneSlot<T>>,
-}
-
-pub type WirelessAndroidAutoPhone = WirelessPhone<TcpStream>;
-pub type WirelessCarPlayPhone = WirelessPhone<RfcommConnection>;
-
-impl<T> Clone for WirelessPhone<T> {
-    fn clone(&self) -> Self {
-        Self {
-            id: self.id,
-            peer: self.peer.clone(),
-            slot: Arc::clone(&self.slot),
-        }
-    }
-}
-
-impl<T> fmt::Debug for WirelessPhone<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("WirelessPhone")
-            .field("id", &self.id)
-            .field("peer", &self.peer)
-            .field("in_use", &self.is_in_use())
-            .finish()
-    }
-}
-
-impl<T> PartialEq for WirelessPhone<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-    }
-}
-
-impl<T> Eq for WirelessPhone<T> {}
-
-impl<T> WirelessPhone<T> {
-    pub fn peer(&self) -> &str {
-        &self.peer
-    }
-
-    pub fn is_in_use(&self) -> bool {
-        self.slot.in_use.load(Ordering::Acquire)
-    }
-
-    pub fn claim(&self) -> Option<(T, WirelessLease)> {
-        let connection = self.slot.connection.lock().ok()?.take()?;
-        self.slot.in_use.store(true, Ordering::Release);
-        Some((
-            connection,
-            WirelessLease {
-                in_use: Arc::clone(&self.slot.in_use),
-                ended_by_phone: Arc::clone(&self.slot.ended_by_phone),
-            },
-        ))
-    }
-
-    fn is_finished(&self) -> bool {
-        !self.is_in_use()
-            && self
-                .slot
-                .connection
-                .lock()
-                .map_or(true, |connection| connection.is_none())
-    }
-}
-
-#[derive(Debug)]
-pub struct WirelessLease {
-    in_use: Arc<AtomicBool>,
-    ended_by_phone: Arc<AtomicBool>,
-}
-
-impl WirelessLease {
-    pub fn ended_by_phone(&self) {
-        self.ended_by_phone.store(true, Ordering::Release);
-    }
-}
-
-impl Drop for WirelessLease {
-    fn drop(&mut self) {
-        self.in_use.store(false, Ordering::Release);
-    }
-}
-
-pub struct WirelessPhones<T> {
-    phones: Arc<Mutex<Vec<WirelessPhone<T>>>>,
-    next_id: Arc<AtomicU64>,
-    ended_by_phone: Arc<AtomicBool>,
-}
-
-impl<T> Clone for WirelessPhones<T> {
-    fn clone(&self) -> Self {
-        Self {
-            phones: Arc::clone(&self.phones),
-            next_id: Arc::clone(&self.next_id),
-            ended_by_phone: Arc::clone(&self.ended_by_phone),
-        }
-    }
-}
-
-impl<T> Default for WirelessPhones<T> {
-    fn default() -> Self {
-        Self {
-            phones: Arc::default(),
-            next_id: Arc::default(),
-            ended_by_phone: Arc::default(),
-        }
-    }
-}
-
-impl<T> fmt::Debug for WirelessPhones<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("WirelessPhones")
-            .field(
-                "phones",
-                &self.phones.lock().map(|phones| phones.len()).ok(),
-            )
-            .finish()
-    }
-}
-
-impl<T> WirelessPhones<T> {
-    pub fn snapshot(&self) -> Vec<WirelessPhone<T>> {
-        let Ok(mut phones) = self.phones.lock() else {
-            return Vec::new();
-        };
-        phones.retain(|phone| !phone.is_finished());
-        phones.clone()
-    }
-
-    fn take_ended_by_phone(&self) -> bool {
-        self.ended_by_phone.swap(false, Ordering::AcqRel)
-    }
-
-    pub(crate) fn offer(&self, connection: T, peer: String) -> bool {
-        let Ok(mut phones) = self.phones.lock() else {
-            return false;
-        };
-        phones.retain(|phone| !phone.is_finished());
-        if phones.iter().any(WirelessPhone::is_in_use) {
-            return false;
-        }
-        phones.clear();
-        phones.push(WirelessPhone {
-            id: self.next_id.fetch_add(1, Ordering::Relaxed),
-            peer,
-            slot: Arc::new(PhoneSlot {
-                connection: Mutex::new(Some(connection)),
-                in_use: Arc::new(AtomicBool::new(false)),
-                ended_by_phone: Arc::clone(&self.ended_by_phone),
-            }),
-        });
-        true
-    }
-}
-
 pub(crate) type SharedBluetoothAddress = Arc<RwLock<Option<[u8; 6]>>>;
 pub(crate) type SharedBluetoothControl = Arc<RwLock<Option<BluetoothControl>>>;
-type SharedPeer = Arc<Mutex<Option<String>>>;
 type SharedFocus = Arc<Mutex<Option<(String, Instant)>>>;
 type SharedDismissed = Arc<Mutex<HashSet<String>>>;
 type SharedStation = Arc<Mutex<Option<String>>>;
@@ -262,7 +96,8 @@ pub struct WirelessPhoneDirectory {
     state_dir: PathBuf,
     android_auto: WirelessPhones<TcpStream>,
     carplay: WirelessPhones<RfcommConnection>,
-    android_auto_peer: SharedPeer,
+    bootstraps: BootstrapLedger,
+    actions: UserActions,
     bluetooth_control: SharedBluetoothControl,
     focus: SharedFocus,
     dismissed: SharedDismissed,
@@ -277,7 +112,18 @@ impl WirelessPhoneDirectory {
     }
 
     pub fn active(&self) -> Option<String> {
-        active_peer(&self.carplay, &self.android_auto, &self.android_auto_peer)
+        active_peer(&self.carplay, &self.android_auto)
+    }
+
+    pub fn has_session(&self) -> bool {
+        [
+            self.carplay.snapshot().iter().any(WirelessPhone::is_in_use),
+            self.android_auto
+                .snapshot()
+                .iter()
+                .any(WirelessPhone::is_in_use),
+        ]
+        .contains(&true)
     }
 
     pub fn android_auto_station(&self) -> Option<String> {
@@ -287,28 +133,18 @@ impl WirelessPhoneDirectory {
     pub fn connect(&self, address: &str) -> io::Result<()> {
         let phone = known_phones::promote(&self.state_dir, address)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown phone"))?;
+        self.actions.record(&phone.address, UserAction::Connect);
         set_dismissed(&self.dismissed, &phone.address, false);
         self.admit_station(&phone.address);
         if let Ok(mut focus) = self.focus.lock() {
             *focus = Some((phone.address.clone(), Instant::now() + FOCUS_WINDOW));
         }
-        for queued in self.carplay.snapshot() {
-            if queued.peer() != phone.address {
-                drop(queued.claim());
-            }
-        }
-        let android_auto_queued_for_target = self
-            .android_auto_peer
-            .lock()
-            .is_ok_and(|peer| peer.as_deref() == Some(phone.address.as_str()));
-        if !android_auto_queued_for_target {
-            for queued in self.android_auto.snapshot() {
-                drop(queued.claim());
-            }
-        }
+        let other_phone = |owner: Option<&str>| owner != Some(phone.address.as_str());
+        self.carplay.withdraw_queued(other_phone);
+        self.android_auto.withdraw_queued(other_phone);
         if phone.kind == PhoneKind::AndroidAuto
-            && self.android_auto.snapshot().is_empty()
-            && !android_auto_queued_for_target
+            && self.android_auto.is_empty()
+            && !self.bootstraps.last_accepted(&phone.address)
         {
             self.kick_android_auto_station("settings connect");
         }
@@ -325,31 +161,28 @@ impl WirelessPhoneDirectory {
     }
 
     pub fn dismiss(&self, address: &str) {
+        self.actions.record(address, UserAction::Dismiss);
         set_dismissed(&self.dismissed, address, true);
         if let Ok(mut focus) = self.focus.lock()
             && focus.as_ref().is_some_and(|(target, _)| target == address)
         {
             *focus = None;
         }
-        for queued in self.carplay.snapshot() {
-            if queued.peer() == address {
-                drop(queued.claim());
-            }
-        }
-        if self
-            .android_auto_peer
-            .lock()
-            .is_ok_and(|peer| peer.as_deref() == Some(address))
-        {
-            for queued in self.android_auto.snapshot() {
-                drop(queued.claim());
-            }
-        }
+        self.withdraw(address);
         self.disconnect(address);
         self.deny_station(address);
     }
 
+    fn withdraw(&self, address: &str) {
+        self.carplay.withdraw_queued(|owner| owner == Some(address));
+        self.android_auto
+            .withdraw_queued(|owner| owner == Some(address));
+    }
+
     pub fn forget(&self, address: &str) -> io::Result<()> {
+        self.actions.record(address, UserAction::Forget);
+        self.bootstraps.forget(address);
+        self.withdraw(address);
         known_phones::forget(&self.state_dir, address)?;
         set_dismissed(&self.dismissed, address, false);
         self.admit_station(address);
@@ -365,14 +198,13 @@ impl WirelessPhoneDirectory {
     }
 
     fn deny_station(&self, address: &str) {
-        let owns_station = self
-            .android_auto_peer
-            .lock()
-            .is_ok_and(|peer| peer.as_deref() == Some(address));
-        let Some(station) = owns_station
-            .then(|| self.android_auto_station.lock().ok()?.clone())
-            .flatten()
-        else {
+        let station = self.bootstraps.station_of(address).or_else(|| {
+            self.bootstraps
+                .last_accepted(address)
+                .then(|| self.android_auto_station())
+                .flatten()
+        });
+        let Some(station) = station else {
             return;
         };
         if let Ok(mut denied) = self.denied.lock() {
@@ -428,17 +260,33 @@ impl WirelessPhoneDirectory {
     }
 
     fn admit_station(&self, address: &str) {
-        let Some(station) = self
-            .denied
-            .lock()
-            .ok()
-            .and_then(|mut denied| denied.remove(address))
-        else {
-            return;
-        };
-        if let Some(stations) = current_stations(&self.access_point)
-            && let Err(error) = stations.admit(&station)
-        {
+        admit_station(&self.denied, address, |station| {
+            current_stations(&self.access_point).map_or(Ok(()), |stations| stations.admit(station))
+        });
+    }
+}
+
+fn admit_station<E: fmt::Display>(
+    denied: &SharedDenied,
+    address: &str,
+    admit: impl FnOnce(&str) -> std::result::Result<(), E>,
+) {
+    let station = denied
+        .lock()
+        .ok()
+        .and_then(|denied| denied.get(address).cloned());
+    let Some(station) = station else {
+        return;
+    };
+    match admit(&station) {
+        Ok(()) => {
+            if let Ok(mut denied) = denied.lock()
+                && denied.get(address) == Some(&station)
+            {
+                denied.remove(address);
+            }
+        }
+        Err(error) => {
             tracing::warn!(peer = address, station, %error, "readmitting the phone to Wi-Fi failed");
         }
     }
@@ -471,19 +319,10 @@ fn current_stations(access_point: &SharedAccessPoint) -> Option<StationControl> 
 fn active_peer(
     carplay: &WirelessPhones<RfcommConnection>,
     android_auto: &WirelessPhones<TcpStream>,
-    android_auto_peer: &SharedPeer,
 ) -> Option<String> {
-    if let Some(phone) = carplay
-        .snapshot()
-        .into_iter()
-        .find(WirelessPhone::is_in_use)
-    {
-        return Some(phone.peer().to_owned());
-    }
-    if android_auto.snapshot().iter().any(WirelessPhone::is_in_use) {
-        return android_auto_peer.lock().ok()?.clone();
-    }
-    None
+    carplay
+        .active_owner()
+        .or_else(|| android_auto.active_owner())
 }
 
 fn current_control(control: &SharedBluetoothControl) -> Option<BluetoothControl> {
@@ -540,7 +379,7 @@ pub struct WirelessService {
     page_now: Arc<AtomicBool>,
     hand_back: Arc<AtomicBool>,
     usb_ended: Arc<AtomicBool>,
-    usb_projection: Arc<AtomicBool>,
+    usb_projection: Arc<UsbGate>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -561,7 +400,8 @@ impl WirelessService {
         let wifi_present = Arc::new(AtomicBool::new(wifi_interface(wireless).is_some()));
         let passkeys = PairingPasskeys::default();
         let page_now = Arc::new(AtomicBool::new(false));
-        let usb_projection = Arc::new(AtomicBool::new(false));
+        let usb_projection = Arc::new(UsbGate::default());
+        let actions = UserActions::default();
         let hand_back = Arc::new(AtomicBool::new(false));
         let usb_ended = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
@@ -571,12 +411,14 @@ impl WirelessService {
             Arc::clone(&bluetooth_control),
             passkeys.clone(),
             state_dir.clone(),
-        );
+        )
+        .with_user_actions(actions.clone());
         let directory = WirelessPhoneDirectory {
             state_dir: state_dir.clone(),
             android_auto: android_auto.clone(),
             carplay: carplay.clone(),
-            android_auto_peer: SharedPeer::default(),
+            bootstraps: BootstrapLedger::default(),
+            actions,
             bluetooth_control: Arc::clone(&bluetooth_control),
             focus: SharedFocus::default(),
             dismissed: SharedDismissed::default(),
@@ -589,7 +431,8 @@ impl WirelessService {
             let wireless = wireless.clone();
             let projection = ProjectionListener {
                 phones: android_auto.clone(),
-                peer: Arc::clone(&directory.android_auto_peer),
+                bootstraps: directory.bootstraps.clone(),
+                actions: directory.actions.clone(),
                 dismissed: Arc::clone(&directory.dismissed),
                 station: Arc::clone(&directory.android_auto_station),
                 denied: Arc::clone(&directory.denied),
@@ -630,7 +473,6 @@ impl WirelessService {
                 carplay: carplay.clone(),
                 bluetooth_address: Arc::clone(&bluetooth_address),
                 bluetooth_control: Arc::clone(&bluetooth_control),
-                android_auto_peer: Arc::clone(&directory.android_auto_peer),
                 focus: Arc::clone(&directory.focus),
                 dismissed: Arc::clone(&directory.dismissed),
                 directory: directory.clone(),
@@ -643,7 +485,6 @@ impl WirelessService {
                 page_now: Arc::clone(&page_now),
                 hand_back: Arc::clone(&hand_back),
                 usb_ended: Arc::clone(&usb_ended),
-                aa_was_active: AtomicBool::new(false),
                 usb_projection: Arc::clone(&usb_projection),
                 stop: Arc::clone(&stop),
             };
@@ -707,18 +548,16 @@ impl WirelessService {
     }
 
     pub fn set_usb_projection(&self, active: bool) {
-        if self.usb_projection.swap(active, Ordering::AcqRel) == active {
+        let changed = self.usb_projection.set(active, || {
+            self.android_auto.take_ended();
+            self.carplay.withdraw_queued(|_| true);
+            self.android_auto.withdraw_queued(|_| true);
+        });
+        if !changed {
             return;
         }
         if active {
             tracing::info!("a phone is projecting over USB; taking the wireless hotspot down");
-            self.android_auto.take_ended_by_phone();
-            for queued in self.carplay.snapshot() {
-                drop(queued.claim());
-            }
-            for queued in self.android_auto.snapshot() {
-                drop(queued.claim());
-            }
         } else {
             tracing::info!("USB projection ended; restoring the wireless hotspot");
             self.usb_ended.store(true, Ordering::Release);
@@ -759,6 +598,10 @@ impl WirelessService {
         Arc::clone(&self.bluetooth_control)
     }
 
+    pub(crate) fn user_actions(&self) -> UserActions {
+        self.directory.actions.clone()
+    }
+
     pub(crate) fn shared_page_now(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.page_now)
     }
@@ -777,12 +620,32 @@ impl Drop for WirelessService {
     }
 }
 
-fn should_force_android_auto_rebootstrap(
-    was_active: bool,
-    is_active: bool,
-    ended_cleanly: bool,
-) -> bool {
-    was_active && !is_active && !ended_cleanly
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndedSessionResponse {
+    Ignore,
+    Dismiss,
+    Rebootstrap,
+}
+
+fn response_to_ended_session(
+    ended: &EndedPhone,
+    actions: &UserActions,
+    replaced: bool,
+    usb_projection: bool,
+) -> EndedSessionResponse {
+    let superseded = ended
+        .owner
+        .as_deref()
+        .is_some_and(|owner| actions.supersedes(owner, ended.at));
+    if superseded || replaced {
+        EndedSessionResponse::Ignore
+    } else if ended.clean {
+        EndedSessionResponse::Dismiss
+    } else if usb_projection {
+        EndedSessionResponse::Ignore
+    } else {
+        EndedSessionResponse::Rebootstrap
+    }
 }
 
 fn spawn_named(name: &str, body: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>> {
@@ -834,12 +697,13 @@ fn serve_call_audio(hands_free: &HandsFree, stop: &AtomicBool) {
 
 struct ProjectionListener {
     phones: WirelessPhones<TcpStream>,
-    peer: SharedPeer,
+    bootstraps: BootstrapLedger,
+    actions: UserActions,
     dismissed: SharedDismissed,
     station: SharedStation,
     denied: SharedDenied,
     read_timeout: Duration,
-    usb_projection: Arc<AtomicBool>,
+    usb_projection: Arc<UsbGate>,
 }
 
 fn supervise_access_point(
@@ -855,7 +719,7 @@ fn supervise_access_point(
     let mut waiting_logged = false;
     crate::usb_monitor::start();
     while !stop.load(Ordering::Relaxed) {
-        if usb_projection.load(Ordering::Acquire) {
+        if usb_projection.is_active() {
             sleep_unless_stopped(stop, SUPERVISOR_POLL);
             continue;
         }
@@ -893,7 +757,7 @@ fn supervise_access_point(
             );
             continue;
         }
-        if usb_projection.load(Ordering::Acquire) {
+        if usb_projection.is_active() {
             continue;
         }
         sleep_unless_stopped(stop, ACCESS_POINT_RETRY);
@@ -920,30 +784,24 @@ fn run_access_point(
     let config = resolve_access_point(wireless, interface, state_dir)?;
     let mut access_point = AccessPoint::start(config)
         .map_err(|error| Error::Runtime(format!("starting the access point failed: {error}")))?;
-    let listener = TcpListener::bind(SocketAddrV4::new(
-        wireless.access_point_address,
-        wireless.android_auto_port,
-    ))
-    .and_then(|listener| listener.set_nonblocking(true).map(|()| listener))
-    .map_err(|error| {
-        Error::Runtime(format!(
-            "binding the Android Auto projection listener failed: {error}"
-        ))
-    })?;
+    let listener = android_auto_listener(wireless)?;
     publish(shared, &mut access_point);
-    deny_stations(&access_point.stations(), &projection.denied);
+    deny_stations(&access_point.stations(), projection);
 
     let mut next_check = Instant::now() + ACCESS_POINT_CHECK_INTERVAL;
     while !stop.load(Ordering::Relaxed)
-        && !projection.usb_projection.load(Ordering::Acquire)
+        && !projection.usb_projection.is_active()
         && current_radio(radio, wireless) == (wireless.channel, wireless.channel_width_mhz)
     {
-        match listener.accept() {
-            Ok((stream, peer)) => accept_projection(wireless, interface, projection, stream, peer),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+        match listener.as_ref().map(TcpListener::accept) {
+            Some(Ok((stream, peer))) => {
+                accept_projection(wireless, interface, projection, stream, peer);
+            }
+            Some(Err(error)) if error.kind() != io::ErrorKind::WouldBlock => {
+                tracing::warn!(%error, "accepting a projection connection failed");
                 thread::sleep(SUPERVISOR_POLL);
             }
-            Err(error) => tracing::warn!(%error, "accepting a projection connection failed"),
+            Some(Err(_)) | None => thread::sleep(SUPERVISOR_POLL),
         }
         if Instant::now() >= next_check {
             access_point
@@ -961,10 +819,30 @@ fn run_access_point(
     Ok(())
 }
 
-fn deny_stations(stations: &StationControl, denied: &SharedDenied) {
-    let denied: Vec<String> = denied
+fn android_auto_listener(wireless: &WirelessConfig) -> Result<Option<TcpListener>> {
+    if !wireless.android_auto {
+        return Ok(None);
+    }
+    TcpListener::bind(SocketAddrV4::new(
+        wireless.access_point_address,
+        wireless.android_auto_port,
+    ))
+    .and_then(|listener| listener.set_nonblocking(true).map(|()| Some(listener)))
+    .map_err(|error| {
+        Error::Runtime(format!(
+            "binding the Android Auto projection listener failed: {error}"
+        ))
+    })
+}
+
+fn deny_stations(stations: &StationControl, projection: &ProjectionListener) {
+    let denied: Vec<String> = projection
+        .denied
         .lock()
-        .map(|denied| denied.values().cloned().collect())
+        .map(|mut denied| {
+            denied.retain(|address, _| is_dismissed(&projection.dismissed, address));
+            denied.values().cloned().collect()
+        })
         .unwrap_or_default();
     for station in denied {
         if let Err(error) = stations.deny(&station) {
@@ -1019,6 +897,7 @@ fn accept_projection(
     stream: TcpStream,
     peer: SocketAddr,
 ) {
+    let accepted_at = Instant::now();
     let address = match peer {
         SocketAddr::V4(peer)
             if peer.ip().octets()[..3] == wireless.access_point_address.octets()[..3] =>
@@ -1031,8 +910,14 @@ fn accept_projection(
         tracing::warn!(%peer, "rejecting a projection connection from outside the access point");
         return;
     };
-    let bootstrapped_by = projection.peer.lock().ok().and_then(|peer| peer.clone());
-    if bootstrapped_by.is_some_and(|address| is_dismissed(&projection.dismissed, &address)) {
+    let station = access_point::station_for(interface, address);
+    let owner = projection.bootstraps.owner_of(station.as_deref());
+    if owner.as_ref().is_some_and(|owner| {
+        is_dismissed(&projection.dismissed, &owner.address)
+            || projection
+                .actions
+                .forgotten_since(&owner.address, owner.since)
+    }) {
         tracing::info!(%peer, "ignoring a projection connection from a disconnected phone");
         return;
     }
@@ -1046,8 +931,15 @@ fn accept_projection(
         return;
     }
     set_tcp_quickack(&stream);
-    if projection.phones.offer(stream, peer.to_string()) {
-        let station = access_point::station_for(interface, address);
+    let offered = projection.usb_projection.admit(accepted_at, || {
+        projection.phones.offer_from(
+            stream,
+            peer.to_string(),
+            owner.map(|owner| owner.address),
+            station.clone(),
+        )
+    });
+    if offered {
         tracing::info!(%peer, station, "wireless Android Auto phone connected");
         if let Ok(mut current) = projection.station.lock() {
             *current = station;
@@ -1102,11 +994,17 @@ pub(crate) fn wireless_state_dir(state_dir: &Path) -> PathBuf {
 pub(crate) fn remember_phone(
     state_dir: &Path,
     control: &SharedBluetoothControl,
+    actions: &UserActions,
     kind: PhoneKind,
     peer: &str,
+    since: Instant,
 ) -> io::Result<()> {
     let name = current_control(control).and_then(|control| control.name(peer));
-    known_phones::remember(state_dir, kind, peer, name.as_deref())
+    actions
+        .unless_forgotten(peer, since, || {
+            known_phones::remember(state_dir, kind, peer, name.as_deref())
+        })
+        .unwrap_or(Ok(()))
 }
 
 fn device_serial_passphrase() -> Option<String> {
@@ -1131,14 +1029,21 @@ fn wpa_passphrase(serial: &str) -> Option<String> {
     (8..=63).contains(&passphrase.len()).then_some(passphrase)
 }
 
+fn is_wpa_passphrase(text: &str) -> bool {
+    (8..=63).contains(&text.len()) && text.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+}
+
 fn persisted_passphrase(state_dir: &Path) -> Result<String> {
     let path = state_dir.join("passphrase");
     match fs::read_to_string(&path) {
-        Ok(passphrase) if (8..=63).contains(&passphrase.trim().len()) => {
+        Ok(passphrase) if is_wpa_passphrase(passphrase.trim()) => {
             return Ok(passphrase.trim().to_owned());
         }
         Ok(_) => {
             tracing::warn!(path = %path.display(), "regenerating an invalid stored passphrase")
+        }
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            tracing::warn!(path = %path.display(), "regenerating an unreadable stored passphrase")
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -1152,15 +1057,7 @@ fn persisted_passphrase(state_dir: &Path) -> Result<String> {
     fs::create_dir_all(state_dir).map_err(|error| {
         Error::Runtime(format!("creating {} failed: {error}", state_dir.display()))
     })?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|error| Error::Runtime(format!("creating {} failed: {error}", path.display())))?;
-    file.write_all(passphrase.as_bytes())
-        .and_then(|()| file.sync_all())
+    write_private_file(&path, passphrase.as_bytes())
         .map_err(|error| Error::Runtime(format!("writing {} failed: {error}", path.display())))?;
     Ok(passphrase)
 }
@@ -1191,7 +1088,6 @@ struct BluetoothDispatch {
     carplay: WirelessPhones<RfcommConnection>,
     bluetooth_address: SharedBluetoothAddress,
     bluetooth_control: SharedBluetoothControl,
-    android_auto_peer: SharedPeer,
     focus: SharedFocus,
     dismissed: SharedDismissed,
     directory: WirelessPhoneDirectory,
@@ -1204,8 +1100,7 @@ struct BluetoothDispatch {
     page_now: Arc<AtomicBool>,
     hand_back: Arc<AtomicBool>,
     usb_ended: Arc<AtomicBool>,
-    aa_was_active: AtomicBool,
-    usb_projection: Arc<AtomicBool>,
+    usb_projection: Arc<UsbGate>,
     stop: Arc<AtomicBool>,
 }
 
@@ -1343,69 +1238,55 @@ impl BluetoothDispatch {
         }
     }
 
-    fn dismiss_android_auto_peer(&self) {
-        let Some(peer) = self
-            .android_auto_peer
-            .lock()
-            .ok()
-            .and_then(|peer| peer.clone())
-        else {
-            return;
-        };
-        tracing::info!(
-            peer,
-            "the phone ended Android Auto; disconnecting it until it is chosen in settings"
-        );
-        self.directory.dismiss(&peer);
+    fn reconcile_android_auto_session(&self) {
+        let usb_projection = self.usb_projection.is_active();
+        for ended in self.android_auto.take_ended() {
+            let replaced = !self.android_auto.is_empty();
+            let actions = &self.directory.actions;
+            match response_to_ended_session(&ended, actions, replaced, usb_projection) {
+                EndedSessionResponse::Ignore => {}
+                EndedSessionResponse::Dismiss => {
+                    if let Some(peer) = ended.owner {
+                        tracing::info!(
+                            peer,
+                            "the phone ended Android Auto; disconnecting it until it is chosen in settings"
+                        );
+                        self.directory.dismiss(&peer);
+                    }
+                }
+                EndedSessionResponse::Rebootstrap => self.rebootstrap_android_auto(&ended),
+            }
+        }
     }
 
-    fn reconcile_android_auto_session(&self) {
-        let usb_projection = self.usb_projection.load(Ordering::Acquire);
-        let is_active = !self.android_auto.snapshot().is_empty();
-        let ended_cleanly = self.android_auto.take_ended_by_phone();
-        if ended_cleanly {
-            self.dismiss_android_auto_peer();
-        }
-        if usb_projection {
-            self.aa_was_active.store(false, Ordering::Release);
-            return;
-        }
-        let was_active = self.aa_was_active.swap(is_active, Ordering::AcqRel);
-        if should_force_android_auto_rebootstrap(was_active, is_active, ended_cleanly) {
-            let peer = self
-                .android_auto_peer
-                .lock()
-                .ok()
-                .and_then(|peer| peer.clone());
-            let station = self.directory.android_auto_station();
-            let access_point_up = self
-                .access_point
-                .read()
-                .ok()
-                .is_some_and(|access_point| access_point.is_some());
-            let kicked = self
-                .directory
-                .kick_android_auto_station("unexpected Android Auto disconnect");
-            self.hand_back.store(true, Ordering::Release);
-            self.page_now.store(true, Ordering::Release);
-            tracing::info!(
-                peer,
-                station,
-                access_point_up,
-                kicked,
-                "wireless Android Auto ended unexpectedly; deauthenticating Wi-Fi and paging for a fresh projection bootstrap"
-            );
-        }
+    fn rebootstrap_android_auto(&self, ended: &EndedPhone) {
+        let access_point_up = self
+            .access_point
+            .read()
+            .ok()
+            .is_some_and(|access_point| access_point.is_some());
+        let kicked = self
+            .directory
+            .kick_android_auto_station("unexpected Android Auto disconnect");
+        self.hand_back.store(true, Ordering::Release);
+        self.page_now.store(true, Ordering::Release);
+        tracing::info!(
+            peer = ended.owner,
+            station = ended.station,
+            access_point_up,
+            kicked,
+            "wireless Android Auto ended unexpectedly; deauthenticating Wi-Fi and paging for a fresh projection bootstrap"
+        );
     }
 
     fn page_last_phone(&self, service: &BluetoothService, mode: BluetoothMode, hand_back: bool) {
-        if self.usb_projection.load(Ordering::Acquire) {
+        if self.usb_projection.is_active() {
             if hand_back {
                 self.hand_back.store(true, Ordering::Release);
             }
             return;
         }
-        if !self.carplay.snapshot().is_empty() || !self.android_auto.snapshot().is_empty() {
+        if !self.carplay.is_empty() || !self.android_auto.is_empty() {
             return;
         }
         let last_platform = load_last_display_platform(&self.platform_state_dir);
@@ -1470,6 +1351,14 @@ impl BluetoothDispatch {
             }
             return;
         }
+        if self
+            .directory
+            .actions
+            .forgotten_since(&peer, connection.accepted_at)
+        {
+            tracing::info!(peer, "turning away a phone that was just forgotten");
+            return;
+        }
         if connection.profile != RfcommProfile::HandsFree && !focus_allows(&self.focus, &peer) {
             tracing::info!(
                 peer,
@@ -1478,14 +1367,18 @@ impl BluetoothDispatch {
             return;
         }
         if connection.profile == RfcommProfile::Iap2 {
-            if self.usb_projection.load(Ordering::Acquire) {
+            if self.usb_projection.is_active() {
                 tracing::info!(
                     peer,
                     "ignoring wireless CarPlay while a phone projects over USB"
                 );
                 return;
             }
-            if self.carplay.offer(connection, peer.clone()) {
+            let offered = self.usb_projection.admit(connection.accepted_at, || {
+                self.carplay
+                    .offer_from(connection, peer.clone(), Some(peer.clone()), None)
+            });
+            if offered {
                 tracing::info!(peer, "wireless CarPlay phone connected over Bluetooth");
             } else {
                 tracing::info!(
@@ -1502,7 +1395,8 @@ impl BluetoothDispatch {
             phone_audio: Arc::clone(&self.phone_audio),
             access_point: Arc::clone(&self.access_point),
             bluetooth_control: Arc::clone(&self.bluetooth_control),
-            android_auto_peer: Arc::clone(&self.android_auto_peer),
+            bootstraps: self.directory.bootstraps.clone(),
+            actions: self.directory.actions.clone(),
             hands_free: self.hands_free.clone(),
             usb_projection: Arc::clone(&self.usb_projection),
             calls_need_usb: mode == BluetoothMode::HandsFreeOnly,
@@ -1525,9 +1419,10 @@ struct RfcommLinks {
     phone_audio: Arc<AtomicBool>,
     access_point: SharedAccessPoint,
     bluetooth_control: SharedBluetoothControl,
-    android_auto_peer: SharedPeer,
+    bootstraps: BootstrapLedger,
+    actions: UserActions,
     hands_free: HandsFree,
-    usb_projection: Arc<AtomicBool>,
+    usb_projection: Arc<UsbGate>,
     calls_need_usb: bool,
     state_dir: PathBuf,
 }
@@ -1535,8 +1430,7 @@ struct RfcommLinks {
 impl RfcommLinks {
     fn keeps_calls_on_phone(&self, peer: &str) -> bool {
         let projecting = self.phone_audio.load(Ordering::Relaxed)
-            && active_peer(&self.carplay, &self.android_auto, &self.android_auto_peer).as_deref()
-                == Some(peer);
+            && active_peer(&self.carplay, &self.android_auto).as_deref() == Some(peer);
         projecting || (self.calls_need_usb && !self.hands_free.projecting_over_usb())
     }
 }
@@ -1595,7 +1489,7 @@ fn bootstrap_android_auto(
     if !wireless.android_auto {
         return Ok(());
     }
-    if links.hands_free.projecting_over_usb() || links.usb_projection.load(Ordering::Acquire) {
+    if links.hands_free.projecting_over_usb() || links.usb_projection.is_active() {
         tracing::info!(
             peer,
             "declining wireless Android Auto while a phone projects over USB"
@@ -1618,23 +1512,33 @@ fn bootstrap_android_auto(
         },
     };
     tracing::info!(peer, "starting the Android Auto wireless bootstrap");
-    wpp::run_bootstrap(connection, config, stop, |event| {
+    let started_at = connection.accepted_at;
+    let attempt = links.bootstraps.begin(peer);
+    let mut accepted = false;
+    let result = wpp::run_bootstrap(connection, config, stop, |event| {
         tracing::info!(peer, ?event, "Android Auto wireless bootstrap");
         if event.phone_accepted() {
-            if let Ok(mut joined) = links.android_auto_peer.lock() {
-                *joined = Some(peer.to_owned());
+            accepted = true;
+            if links.actions.forgotten_since(peer, started_at) {
+                return;
             }
+            links.bootstraps.accepted(attempt, peer);
             if let Err(error) = remember_phone(
                 &links.state_dir,
                 &links.bluetooth_control,
+                &links.actions,
                 PhoneKind::AndroidAuto,
                 peer,
+                started_at,
             ) {
                 tracing::warn!(peer, %error, "remembering the Android Auto phone failed");
             }
         }
-    })
-    .map_err(|error| Error::Runtime(error.to_string()))
+    });
+    if !accepted {
+        links.bootstraps.abandon(attempt);
+    }
+    result.map_err(|error| Error::Runtime(error.to_string()))
 }
 
 pub(crate) fn wait_for_access_point(
@@ -1660,15 +1564,6 @@ mod tests {
 
     use super::*;
 
-    fn connected_pair() -> (TcpStream, SocketAddr) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
-        let peer = client.local_addr().expect("peer");
-        let (server, _) = listener.accept().expect("accept");
-        drop(client);
-        (server, peer)
-    }
-
     #[test]
     fn a_chosen_phone_holds_focus_until_it_expires() {
         let focus = SharedFocus::default();
@@ -1686,60 +1581,96 @@ mod tests {
         assert!(focus.lock().expect("focus").is_none());
     }
 
+    fn ended(owner: &str, clean: bool, at: Instant) -> EndedPhone {
+        EndedPhone {
+            owner: Some(owner.to_owned()),
+            station: None,
+            clean,
+            at,
+        }
+    }
+
     #[test]
-    fn a_claimed_phone_stays_listed_until_its_lease_drops() {
-        let phones = WirelessPhones::<TcpStream>::default();
-        let (stream, peer) = connected_pair();
-        assert!(phones.offer(stream, peer.to_string()));
-        let listed = phones.snapshot();
-        assert_eq!(listed.len(), 1);
-
-        let (_stream, lease) = listed[0].claim().expect("claim");
-        assert!(listed[0].claim().is_none());
-        assert_eq!(phones.snapshot().len(), 1);
-
-        let (stream, peer) = connected_pair();
-        assert!(
-            !phones.offer(stream, peer.to_string()),
-            "a running session keeps its slot"
+    fn an_ended_session_is_answered_by_its_own_reason() {
+        let actions = UserActions::default();
+        let at = Instant::now();
+        let respond = |clean, replaced, usb| {
+            response_to_ended_session(&ended("pixel", clean, at), &actions, replaced, usb)
+        };
+        assert_eq!(
+            respond(false, false, false),
+            EndedSessionResponse::Rebootstrap
         );
-
-        drop(lease);
-        assert!(phones.snapshot().is_empty());
+        assert_eq!(respond(true, false, false), EndedSessionResponse::Dismiss);
+        assert_eq!(respond(true, false, true), EndedSessionResponse::Dismiss);
+        assert_eq!(respond(false, false, true), EndedSessionResponse::Ignore);
+        assert_eq!(respond(true, true, false), EndedSessionResponse::Ignore);
+        assert_eq!(respond(false, true, false), EndedSessionResponse::Ignore);
     }
 
     #[test]
-    fn a_phone_ended_session_is_reported_once() {
-        let phones = WirelessPhones::<TcpStream>::default();
-        let (stream, peer) = connected_pair();
-        assert!(phones.offer(stream, peer.to_string()));
-        let (_stream, lease) = phones.snapshot()[0].claim().expect("claim");
-        assert!(!phones.take_ended_by_phone());
-        lease.ended_by_phone();
-        drop(lease);
-        assert!(phones.take_ended_by_phone());
-        assert!(!phones.take_ended_by_phone());
+    fn a_delayed_disconnect_cannot_undo_a_later_choice() {
+        for action in [UserAction::Connect, UserAction::Forget] {
+            let actions = UserActions::default();
+            let old = ended("pixel", true, Instant::now());
+            actions.record("pixel", action);
+            assert_eq!(
+                response_to_ended_session(&old, &actions, false, false),
+                EndedSessionResponse::Ignore
+            );
+            let new = ended("pixel", true, Instant::now() + Duration::from_nanos(1));
+            assert_eq!(
+                response_to_ended_session(&new, &actions, false, false),
+                EndedSessionResponse::Dismiss
+            );
+        }
     }
 
     #[test]
-    fn unexpected_android_auto_death_forces_rebootstrap_but_clean_shutdown_does_not() {
-        assert!(should_force_android_auto_rebootstrap(true, false, false));
-        assert!(!should_force_android_auto_rebootstrap(true, false, true));
-        assert!(!should_force_android_auto_rebootstrap(false, false, false));
-        assert!(!should_force_android_auto_rebootstrap(true, true, false));
+    fn a_failed_admission_keeps_the_station_for_a_retry() {
+        let denied = SharedDenied::default();
+        let deny = |station: &str| {
+            denied
+                .lock()
+                .expect("denied")
+                .insert("pixel".to_owned(), station.to_owned());
+        };
+        let station = || denied.lock().expect("denied").get("pixel").cloned();
+        deny("mac");
+        admit_station(&denied, "pixel", |_| Err("busy"));
+        assert_eq!(station().as_deref(), Some("mac"));
+        admit_station(&denied, "pixel", |station| {
+            assert_eq!(station, "mac");
+            deny("new-mac");
+            Ok::<_, String>(())
+        });
+        assert_eq!(station().as_deref(), Some("new-mac"));
+        admit_station(&denied, "pixel", |_| Ok::<_, String>(()));
+        assert_eq!(station(), None);
     }
 
     #[test]
-    fn an_unclaimed_connection_is_replaced_by_a_retry() {
-        let phones = WirelessPhones::<TcpStream>::default();
-        let (first, peer) = connected_pair();
-        assert!(phones.offer(first, peer.to_string()));
-        let first_id = phones.snapshot()[0].id;
-        let (second, peer) = connected_pair();
-        assert!(phones.offer(second, peer.to_string()));
-        let listed = phones.snapshot();
-        assert_eq!(listed.len(), 1);
-        assert_ne!(listed[0].id, first_id);
+    fn a_carplay_only_configuration_leaves_the_android_auto_port_alone() {
+        let occupied = TcpListener::bind("127.0.0.1:0").expect("occupied port");
+        let mut wireless = WirelessConfig {
+            access_point_address: Ipv4Addr::LOCALHOST,
+            android_auto_port: occupied.local_addr().expect("address").port(),
+            android_auto: false,
+            ..WirelessConfig::default()
+        };
+        assert!(
+            android_auto_listener(&wireless)
+                .expect("no listener")
+                .is_none()
+        );
+        wireless.android_auto = true;
+        assert!(android_auto_listener(&wireless).is_err());
+        drop(occupied);
+        assert!(
+            android_auto_listener(&wireless)
+                .expect("listener")
+                .is_some()
+        );
     }
 
     #[test]
@@ -1800,5 +1731,51 @@ mod tests {
             persisted_passphrase(directory.path()).expect("reload"),
             first
         );
+    }
+
+    #[test]
+    fn malformed_stored_passphrases_are_regenerated() {
+        for stored in [&b"abcd\nefgh"[..], b"abcdefgh\x7f", b"\xff\xfe\xfdabcdef"] {
+            let directory = tempfile::tempdir().expect("tempdir");
+            fs::write(directory.path().join("passphrase"), stored).expect("stored");
+            let regenerated = persisted_passphrase(directory.path()).expect("regenerate");
+            assert_eq!(regenerated.len(), PASSPHRASE_LEN);
+            assert_eq!(
+                persisted_passphrase(directory.path()).expect("reload"),
+                regenerated
+            );
+        }
+        let directory = tempfile::tempdir().expect("tempdir");
+        fs::write(directory.path().join("passphrase"), "my own pass!\n").expect("stored");
+        assert_eq!(
+            persisted_passphrase(directory.path()).expect("valid"),
+            "my own pass!"
+        );
+    }
+
+    #[test]
+    fn a_forgotten_phone_is_not_remembered_by_an_older_callback() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let actions = UserActions::default();
+        let control = SharedBluetoothControl::default();
+        let address = "10:2B:41:7C:00:9E";
+        let remember = |since| {
+            remember_phone(
+                directory.path(),
+                &control,
+                &actions,
+                PhoneKind::AndroidAuto,
+                address,
+                since,
+            )
+            .expect("remember");
+            known_phones::load(directory.path()).len()
+        };
+        let session = Instant::now();
+        assert_eq!(remember(session), 1);
+        actions.record(address, UserAction::Forget);
+        known_phones::forget(directory.path(), address).expect("forget");
+        assert_eq!(remember(session), 0);
+        assert_eq!(remember(Instant::now() + Duration::from_nanos(1)), 1);
     }
 }

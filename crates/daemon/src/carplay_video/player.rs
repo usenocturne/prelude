@@ -50,6 +50,10 @@ impl Player for GstPlayer {
         }
     }
 
+    fn has_failed(&self) -> bool {
+        self.player.as_ref().is_some_and(UrlVideoPlayer::has_failed)
+    }
+
     fn status(&self) -> PlayerStatus {
         let Some(player) = &self.player else {
             return PlayerStatus::default();

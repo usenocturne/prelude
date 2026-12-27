@@ -15,6 +15,7 @@ use crate::{
 };
 
 const DISPLAY_POLL: Duration = Duration::from_millis(16);
+const BUSY_RETRY: Duration = Duration::from_millis(2);
 const DISPLAY_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const WAITING_ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
@@ -106,6 +107,30 @@ impl LinuxDisplayHandle {
         self.update(move |state| {
             cancel_waiting_animation(state);
             state.waiting_overlay = Some(frame);
+        })
+    }
+
+    pub fn set_waiting_overlay_if_idle(&self, frame: Vec<u8>) -> Result<bool> {
+        validate_frame(&frame)?;
+        let frame = Arc::<[u8]>::from(frame);
+        let mut shown = false;
+        self.update(|state| {
+            if !state.projection_active {
+                cancel_waiting_animation(state);
+                state.waiting_overlay = Some(frame);
+                shown = true;
+            }
+        })?;
+        Ok(shown)
+    }
+
+    pub fn publish_projection_status(&self, frame: Vec<u8>, active: bool) -> Result<()> {
+        validate_frame(&frame)?;
+        let frame = Arc::<[u8]>::from(frame);
+        self.update(|state| {
+            cancel_waiting_animation(state);
+            state.waiting_overlay = Some(frame);
+            state.projection_active = active;
         })
     }
 
@@ -545,15 +570,27 @@ fn run_display(shared: Arc<SharedDisplay>, startup: mpsc::SyncSender<Result<()>>
                 presenter.clear()
             }
         } else {
-            presenter.pump()
+            presenter.pump().map(|()| true)
         };
-        if let Err(detail) = result {
-            if let Ok(mut state) = shared.state.lock() {
-                state.failure = Some(detail.clone());
-                state.stopped = true;
-                shared.changed.notify_all();
+        let committed = match result {
+            Ok(committed) => committed,
+            Err(detail) => {
+                if let Ok(mut state) = shared.state.lock() {
+                    state.failure = Some(detail.clone());
+                    state.stopped = true;
+                    shared.changed.notify_all();
+                }
+                return Err(Error::Backend(detail));
             }
-            return Err(Error::Backend(detail));
+        };
+        if !committed {
+            if let Some(submitted_at) = video_submitted_at
+                && let Ok(mut state) = shared.state.lock()
+            {
+                state.video_submitted_at = Some(submitted_at);
+            }
+            thread::sleep(BUSY_RETRY);
+            continue;
         }
         if let Some(submitted_at) = video_submitted_at
             && let Ok(mut state) = shared.state.lock()
@@ -860,5 +897,32 @@ mod tests {
             visible_frame(&state).as_deref().map(|frame| frame[0]),
             Some(2)
         );
+    }
+
+    #[test]
+    fn a_late_pairing_overlay_cannot_cover_a_claimed_screen() {
+        let size = usize::from(SCREEN_WIDTH) * usize::from(SCREEN_HEIGHT) * 3 / 2;
+        let handle = LinuxDisplayHandle::detached_for_test();
+        let visible = || {
+            visible_frame(&handle.shared.state.lock().expect("state"))
+                .as_deref()
+                .map(|frame| frame[0])
+        };
+        assert!(
+            handle
+                .set_waiting_overlay_if_idle(vec![1; size])
+                .expect("idle overlay")
+        );
+        assert_eq!(visible(), Some(1));
+        handle
+            .publish_projection_status(vec![2; size], true)
+            .expect("projection status");
+        assert!(handle.projection_active());
+        assert!(
+            !handle
+                .set_waiting_overlay_if_idle(vec![3; size])
+                .expect("late overlay")
+        );
+        assert_eq!(visible(), Some(2));
     }
 }

@@ -598,26 +598,30 @@ pub(crate) fn apply_carplay_display_status(
         return Ok(());
     };
     let projection_active = status != DisplayStatus::WaitingForPhone;
-    if *current != Some(status) {
+    let claiming = projection_active && !display.projection_active();
+    if *current != Some(status) || claiming {
         let overlay =
             crate::status_screen::render(DisplayPlatform::CarPlay, status).map_err(|error| {
                 Error::Runtime(format!(
                     "rendering the CarPlay status screen failed: {error}"
                 ))
             })?;
-        display.set_waiting_overlay(overlay).map_err(|error| {
-            Error::Runtime(format!(
-                "setting the CarPlay status overlay failed: {error}"
-            ))
-        })?;
+        display
+            .publish_projection_status(overlay, projection_active)
+            .map_err(|error| {
+                Error::Runtime(format!(
+                    "setting the CarPlay status overlay failed: {error}"
+                ))
+            })?;
+    } else {
+        display
+            .set_projection_active(projection_active)
+            .map_err(|error| {
+                Error::Runtime(format!(
+                    "updating the CarPlay projection activity state failed: {error}"
+                ))
+            })?;
     }
-    display
-        .set_projection_active(projection_active)
-        .map_err(|error| {
-            Error::Runtime(format!(
-                "updating the CarPlay projection activity state failed: {error}"
-            ))
-        })?;
     *current = Some(status);
     Ok(())
 }
@@ -967,28 +971,7 @@ impl ProjectionRuntime for WiredCarkitRuntime {
 
     fn stop(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
-        {
-            let connection = mem::replace(&mut self.connection, RuntimeConnection::Idle);
-            match connection {
-                RuntimeConnection::Idle => {}
-                RuntimeConnection::Active(session) => close_active_session(&self.carrier, session)?,
-                RuntimeConnection::Worker {
-                    handle,
-                    cancellation,
-                    ..
-                } => match cancel_and_join(cancellation, handle) {
-                    Ok(WorkerOutcome::Active(session)) => {
-                        close_active_session(&self.carrier, session)?;
-                    }
-                    Ok(WorkerOutcome::Failed(_)) => {}
-                    Err(_) => {
-                        return Err(Error::Runtime(
-                            "wired session worker terminated during shutdown".to_owned(),
-                        ));
-                    }
-                },
-            }
-        }
+        self.close_connection()?;
         self.last_failure = None;
         self.reconnect.record_success();
         #[cfg(all(target_os = "linux", feature = "linux-media"))]
@@ -998,6 +981,36 @@ impl ProjectionRuntime for WiredCarkitRuntime {
             self.set_display_status(DisplayStatus::WaitingForPhone)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl WiredCarkitRuntime {
+    fn close_connection(&mut self) -> Result<()> {
+        match mem::replace(&mut self.connection, RuntimeConnection::Idle) {
+            RuntimeConnection::Idle => Ok(()),
+            RuntimeConnection::Active(session) => close_active_session(&self.carrier, session),
+            RuntimeConnection::Worker {
+                handle,
+                cancellation,
+                ..
+            } => match cancel_and_join(cancellation, handle) {
+                Ok(WorkerOutcome::Active(session)) => close_active_session(&self.carrier, session),
+                Ok(WorkerOutcome::Failed(_)) => Ok(()),
+                Err(_) => Err(Error::Runtime(
+                    "wired session worker terminated during shutdown".to_owned(),
+                )),
+            },
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for WiredCarkitRuntime {
+    fn drop(&mut self) {
+        if let Err(error) = self.close_connection() {
+            tracing::warn!(%error, "closing the dropped wired CarPlay session failed");
+        }
     }
 }
 
@@ -1306,7 +1319,7 @@ fn run_live_worker(
         );
     }
 
-    let adapter = CarkitStreamAdapter::new(stream);
+    let adapter = CarkitStreamAdapter::new(stream, cancellation.clone());
     let recovery = adapter.recovery_handle();
     let mut session = match WiredCarkitSession::new(adapter, mfi, identification) {
         Ok(session) => {
@@ -2001,10 +2014,11 @@ mod tests {
 
     #[test]
     fn packaged_live_profile_selects_the_automatic_protocol_supervisor() {
-        let config = DaemonConfig::from_toml(include_str!(
+        let Some(config) = crate::config::tests::live_config(include_str!(
             "../../../image/meta-prelude/recipes-core/prelude/files/config-dev.toml"
-        ))
-        .expect("live packaged config");
+        )) else {
+            return;
+        };
         let mut runtime = SelectedRuntime::from_config(&config).expect("automatic runtime");
         assert!(matches!(runtime, SelectedRuntime::Automatic(_)));
         let probe = runtime.probe();
@@ -2146,5 +2160,38 @@ mod tests {
             configured_worker_stop_bound(&config),
             Duration::from_secs(48)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dropped_runtime_stops_its_worker() {
+        let (_directory, config) = experimental_config();
+        let mut runtime = WiredCarkitRuntime::from_config(&config).expect("runtime");
+        let cancellation = CancellationToken::default();
+        let worker_cancellation = cancellation.clone();
+        let (stopped, observed) = std::sync::mpsc::channel();
+        runtime.connection = RuntimeConnection::Worker {
+            handle: std::thread::spawn(move || {
+                while !worker_cancellation.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let _ = stopped.send(());
+                WorkerOutcome::Failed(RuntimeFailure {
+                    component: FailureComponent::Carrier,
+                    detail: "cancelled".to_owned(),
+                })
+            }),
+            progress: Arc::new(Mutex::new(WorkerProgress {
+                stage: WorkerStage::Setup,
+                ncm_link_local: None,
+                ncm_kind: None,
+                audio_output_missing: false,
+            })),
+            cancellation,
+        };
+        drop(runtime);
+        observed
+            .try_recv()
+            .expect("the worker ended before drop returned");
     }
 }

@@ -1,12 +1,15 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     io::{self, Read, Write},
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, BorrowedFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     pin::Pin,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, PoisonError, Weak, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use zbus::{
@@ -31,6 +34,7 @@ const CARPLAY_CHANNEL: u16 = 4;
 const ANDROID_AUTO_CHANNEL: u16 = 8;
 const ADAPTER_WAIT: Duration = Duration::from_secs(30);
 const ADAPTER_POLL: Duration = Duration::from_millis(250);
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const NAME_TIMEOUT: Duration = Duration::from_secs(2);
 const HCITOOL: &str = "/usr/bin/hcitool";
 const HCI_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
@@ -108,7 +112,14 @@ pub struct BluetoothConfig {
 pub struct RfcommConnection {
     pub profile: RfcommProfile,
     pub peer: String,
-    stream: UnixStream,
+    pub accepted_at: Instant,
+    stream: Arc<UnixStream>,
+}
+
+impl AsFd for RfcommConnection {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
 }
 
 impl fmt::Debug for RfcommConnection {
@@ -137,49 +148,54 @@ impl RfcommConnection {
 
 impl Read for RfcommConnection {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.stream.read(buffer)
+        (&*self.stream).read(buffer)
     }
 }
 
 impl Write for RfcommConnection {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.stream.write(buffer)
+        (&*self.stream).write(buffer)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+        (&*self.stream).flush()
     }
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct PairingPasskeys {
-    latest: Arc<Mutex<Option<(String, u32)>>>,
-    unshown: Arc<Mutex<Option<(String, u32)>>>,
+pub struct PairingPasskeys(Arc<Mutex<RecordedPasskeys>>);
+
+#[derive(Debug, Default)]
+struct RecordedPasskeys {
+    latest: Option<(String, u32)>,
+    unshown: Option<(String, u32)>,
 }
 
 impl PairingPasskeys {
     fn record(&self, peer: String, passkey: u32) {
-        if let Ok(mut unshown) = self.unshown.lock() {
-            *unshown = Some((peer.clone(), passkey));
+        if let Ok(mut recorded) = self.0.lock() {
+            recorded.unshown = Some((peer.clone(), passkey));
+            recorded.latest = Some((peer, passkey));
         }
-        if let Ok(mut latest) = self.latest.lock() {
-            *latest = Some((peer, passkey));
+    }
+
+    fn invalidate(&self) {
+        if let Ok(mut recorded) = self.0.lock() {
+            *recorded = RecordedPasskeys::default();
         }
     }
 
     pub fn take_unshown(&self) -> Option<(String, u32)> {
-        self.unshown.lock().ok()?.take()
+        self.0.lock().ok()?.unshown.take()
     }
 
     pub fn take(&self, peer: &str) -> Option<u32> {
-        let mut latest = self.latest.lock().ok()?;
-        if latest
-            .as_ref()
-            .is_some_and(|(recorded, _)| recorded.eq_ignore_ascii_case(peer))
-        {
-            return latest.take().map(|(_, passkey)| passkey);
-        }
-        None
+        self.0
+            .lock()
+            .ok()?
+            .latest
+            .take_if(|(recorded, _)| recorded.eq_ignore_ascii_case(peer))
+            .map(|(_, passkey)| passkey)
     }
 }
 
@@ -227,6 +243,95 @@ enum DeviceCommand {
     Remove(String),
     Name(String, mpsc::Sender<Option<String>>),
     Paired(String, mpsc::Sender<bool>),
+}
+
+impl DeviceCommand {
+    fn changed_peer(&self) -> Option<String> {
+        match self {
+            Self::Connect(peer, _)
+            | Self::Disconnect(peer)
+            | Self::ReleaseHandsFree(peer)
+            | Self::Remove(peer) => Some(peer.to_ascii_uppercase()),
+            Self::Name(..) | Self::Paired(..) => None,
+        }
+    }
+
+    const fn is_connect(&self) -> bool {
+        matches!(self, Self::Connect(..))
+    }
+}
+
+#[derive(Debug, Default)]
+struct PeerQueue {
+    connecting: usize,
+    disconnecting: usize,
+    waiting: VecDeque<DeviceCommand>,
+}
+
+#[derive(Debug, Default)]
+struct PeerCommands(HashMap<String, PeerQueue>);
+
+impl PeerCommands {
+    fn submit(&mut self, peer: &str, command: DeviceCommand) -> Vec<DeviceCommand> {
+        let queue = self.0.entry(peer.to_owned()).or_default();
+        let repeats_connect = match queue.waiting.back() {
+            Some(last) => last.is_connect(),
+            None => queue.connecting > 0 && queue.disconnecting == 0,
+        };
+        if !(command.is_connect() && repeats_connect) {
+            queue.waiting.push_back(command);
+        }
+        self.start_ready(peer)
+    }
+
+    fn finish(&mut self, peer: &str, connect: bool) -> Vec<DeviceCommand> {
+        if let Some(queue) = self.0.get_mut(peer) {
+            let running = if connect {
+                &mut queue.connecting
+            } else {
+                &mut queue.disconnecting
+            };
+            *running = running.saturating_sub(1);
+        }
+        self.start_ready(peer)
+    }
+
+    fn start_ready(&mut self, peer: &str) -> Vec<DeviceCommand> {
+        let mut ready = Vec::new();
+        let Some(queue) = self.0.get_mut(peer) else {
+            return ready;
+        };
+        while let Some(next) = queue.waiting.front() {
+            let blocked = queue.disconnecting > 0 || (next.is_connect() && queue.connecting > 0);
+            if blocked {
+                break;
+            }
+            if next.is_connect() {
+                queue.connecting += 1;
+            } else {
+                queue.disconnecting += 1;
+            }
+            ready.extend(queue.waiting.pop_front());
+        }
+        if queue.connecting == 0 && queue.disconnecting == 0 {
+            self.0.remove(peer);
+        }
+        ready
+    }
+}
+
+struct Completion {
+    finished: tokio::sync::mpsc::UnboundedSender<(String, bool)>,
+    peer: String,
+    connect: bool,
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        let _ = self
+            .finished
+            .send((std::mem::take(&mut self.peer), self.connect));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -439,6 +544,8 @@ async fn serve_commands(
     mut commands: tokio::sync::mpsc::UnboundedReceiver<DeviceCommand>,
     mut stopped: tokio::sync::oneshot::Receiver<()>,
 ) {
+    let mut peers = PeerCommands::default();
+    let (finished, mut completions) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
     loop {
         tokio::select! {
             _ = &mut stopped => return,
@@ -446,15 +553,47 @@ async fn serve_commands(
                 tracing::warn!(reason, "BlueZ dropped the projection registration; registering again");
                 return;
             }
+            Some((peer, connect)) = completions.recv() => {
+                for command in peers.finish(&peer, connect) {
+                    spawn_device_command(connection, adapter_path, command, &finished);
+                }
+            }
             Some(command) = commands.recv() => {
-                let connection = connection.clone();
-                let adapter_path = adapter_path.to_owned();
-                tokio::spawn(async move {
-                    run_device_command(&connection, &adapter_path, command).await;
-                });
+                let ready = match command.changed_peer() {
+                    Some(peer) => peers.submit(&peer, command),
+                    None => vec![command],
+                };
+                for command in ready {
+                    spawn_device_command(connection, adapter_path, command, &finished);
+                }
             }
         }
     }
+}
+
+fn spawn_device_command(
+    connection: &Connection,
+    adapter_path: &str,
+    command: DeviceCommand,
+    finished: &tokio::sync::mpsc::UnboundedSender<(String, bool)>,
+) {
+    let connect = command.is_connect();
+    let completion = command.changed_peer().map(|peer| Completion {
+        finished: finished.clone(),
+        peer,
+        connect,
+    });
+    let connection = connection.clone();
+    let adapter_path = adapter_path.to_owned();
+    tokio::spawn(async move {
+        let _completion = completion;
+        let run = run_device_command(&connection, &adapter_path, command);
+        if connect {
+            run.await;
+        } else if tokio::time::timeout(DISCONNECT_TIMEOUT, run).await.is_err() {
+            tracing::warn!("BlueZ did not answer a phone command in time");
+        }
+    });
 }
 
 async fn run_device_command(connection: &Connection, adapter_path: &str, command: DeviceCommand) {
@@ -615,6 +754,7 @@ async fn register_on(
         kind,
         adapter_path: adapter_path.clone(),
         connections: connections.clone(),
+        live: LiveConnections::default(),
     };
     let server = connection.object_server();
     server
@@ -846,8 +986,8 @@ async fn set_property(
 
 async fn wait_for_adapter(connection: &Connection, path: &str) -> Result<[u8; 6]> {
     let deadline = tokio::time::Instant::now() + ADAPTER_WAIT;
-    loop {
-        let probe = connection
+    let reply = probe_until(deadline, || async {
+        connection
             .call_method(
                 Some("org.bluez"),
                 path,
@@ -855,18 +995,37 @@ async fn wait_for_adapter(connection: &Connection, path: &str) -> Result<[u8; 6]
                 "Get",
                 &("org.bluez.Adapter1", "Address"),
             )
-            .await;
-        match probe {
-            Ok(reply) => {
-                let value: OwnedValue = reply.body().deserialize()?;
-                let address = String::try_from(value)?;
-                return parse_address(&address).ok_or(Error::Protocol(
-                    "BlueZ reported a malformed adapter address",
-                ));
-            }
-            Err(error) if tokio::time::Instant::now() >= deadline => return Err(error.into()),
-            Err(_) => tokio::time::sleep(ADAPTER_POLL).await,
+            .await
+            .map_err(Error::from)
+    })
+    .await?;
+    let value: OwnedValue = reply.body().deserialize()?;
+    let address = String::try_from(value)?;
+    parse_address(&address).ok_or(Error::Protocol(
+        "BlueZ reported a malformed adapter address",
+    ))
+}
+
+async fn probe_until<T, F>(
+    deadline: tokio::time::Instant,
+    mut probe: impl FnMut() -> F,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let mut last_error = Error::Protocol("the Bluetooth adapter did not answer in time");
+    loop {
+        match tokio::time::timeout_at(deadline, probe()).await {
+            Ok(Ok(found)) if tokio::time::Instant::now() < deadline => return Ok(found),
+            Ok(Ok(_)) | Err(_) => return Err(last_error),
+            Ok(Err(error)) => last_error = error,
         }
+        let retry = tokio::time::Instant::now() + ADAPTER_POLL;
+        if retry >= deadline {
+            tokio::time::sleep_until(deadline).await;
+            return Err(last_error);
+        }
+        tokio::time::sleep_until(retry).await;
     }
 }
 
@@ -896,6 +1055,37 @@ struct Profile {
     kind: RfcommProfile,
     adapter_path: String,
     connections: mpsc::Sender<RfcommConnection>,
+    live: LiveConnections,
+}
+
+#[derive(Debug, Default)]
+struct LiveConnections(Mutex<Vec<(String, Weak<UnixStream>)>>);
+
+impl LiveConnections {
+    fn track(&self, peer: &str, stream: &Arc<UnixStream>) {
+        let mut live = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        live.retain(|(_, stream)| stream.strong_count() > 0);
+        live.push((peer.to_owned(), Arc::downgrade(stream)));
+    }
+
+    fn close(&self, peer: &str) -> usize {
+        let mut closed = 0;
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(owner, stream)| {
+                let Some(stream) = stream.upgrade() else {
+                    return false;
+                };
+                if owner != peer {
+                    return true;
+                }
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                closed += 1;
+                false
+            });
+        closed
+    }
 }
 
 #[zbus::interface(name = "org.bluez.Profile1")]
@@ -921,10 +1111,13 @@ impl Profile {
         stream
             .set_nonblocking(false)
             .map_err(|error| zbus::fdo::Error::IOError(error.to_string()))?;
+        let stream = Arc::new(stream);
+        self.live.track(&peer, &stream);
         self.connections
             .send(RfcommConnection {
                 profile: self.kind,
                 peer,
+                accepted_at: Instant::now(),
                 stream,
             })
             .map_err(|_| {
@@ -933,7 +1126,8 @@ impl Profile {
     }
 
     async fn request_disconnection(&self, device: OwnedObjectPath) {
-        tracing::debug!(profile = ?self.kind, device = device.as_str(), "BlueZ requested disconnection");
+        let closed = peer_address(device.as_str()).map_or(0, |peer| self.live.close(&peer));
+        tracing::debug!(profile = ?self.kind, device = device.as_str(), closed, "BlueZ requested disconnection");
     }
 
     async fn release(&self) {}
@@ -962,7 +1156,9 @@ impl Agent {
 
 #[zbus::interface(name = "org.bluez.Agent1")]
 impl Agent {
-    async fn release(&self) {}
+    async fn release(&self) {
+        self.passkeys.invalidate();
+    }
 
     async fn request_pin_code(&self, _device: ObjectPath<'_>) -> zbus::fdo::Result<String> {
         Err(zbus::fdo::Error::Failed(
@@ -1004,7 +1200,9 @@ impl Agent {
         self.trust(&device).await;
     }
 
-    async fn cancel(&self) {}
+    async fn cancel(&self) {
+        self.passkeys.invalidate();
+    }
 }
 
 #[cfg(test)]
@@ -1061,5 +1259,105 @@ mod tests {
         assert!(IAP2_RECORD.contains(&format!("0x{IAP2_CHANNEL:02x}")));
         assert!(CARPLAY_RECORD.contains(CARPLAY_SERVICE_UUID));
         assert!(CARPLAY_RECORD.contains(&format!("0x{CARPLAY_CHANNEL:02x}")));
+    }
+
+    #[test]
+    fn a_cancelled_pairing_forgets_both_copies_of_its_code() {
+        let passkeys = PairingPasskeys::default();
+        let peer = "F0:5C:77:12:34:56";
+        passkeys.record(peer.to_owned(), 42);
+        passkeys.invalidate();
+        assert_eq!(passkeys.take(peer), None);
+        assert_eq!(passkeys.take_unshown(), None);
+        passkeys.record(peer.to_owned(), 43);
+        assert_eq!(passkeys.take(peer), Some(43));
+        assert_eq!(passkeys.take_unshown(), Some((peer.to_owned(), 43)));
+    }
+
+    #[test]
+    fn a_reconnect_waits_for_the_disconnect_of_the_same_phone_only() {
+        let connect = |peer: &str| DeviceCommand::Connect(peer.to_owned(), PhoneKind::CarPlay);
+        let mut peers = PeerCommands::default();
+        assert_eq!(
+            peers
+                .submit("A", DeviceCommand::Disconnect("A".to_owned()))
+                .len(),
+            1
+        );
+        assert!(peers.submit("A", connect("A")).is_empty());
+        assert!(peers.submit("A", connect("A")).is_empty());
+        assert_eq!(peers.submit("B", connect("B")).len(), 1);
+
+        let ready = peers.finish("A", false);
+        assert!(matches!(&ready[..], [DeviceCommand::Connect(peer, _)] if peer == "A"));
+        assert!(peers.submit("A", connect("A")).is_empty());
+
+        let ready = peers.submit("A", DeviceCommand::Disconnect("A".to_owned()));
+        assert!(matches!(&ready[..], [DeviceCommand::Disconnect(_)]));
+        assert!(peers.submit("A", connect("A")).is_empty());
+        assert!(peers.finish("A", true).is_empty());
+        assert_eq!(peers.finish("A", false).len(), 1);
+        assert!(peers.finish("A", true).is_empty());
+        assert!(peers.finish("B", true).is_empty());
+        assert!(peers.0.is_empty());
+    }
+
+    #[test]
+    fn a_disconnect_request_closes_every_channel_of_that_phone_only() {
+        let live = LiveConnections::default();
+        let open = |peer: &str| {
+            let (local, remote) = UnixStream::pair().expect("socket pair");
+            remote
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .expect("read timeout");
+            let local = Arc::new(local);
+            live.track(peer, &local);
+            (local, remote)
+        };
+        let ended = |mut stream: &UnixStream| matches!(stream.read(&mut [0]), Ok(0));
+        let (first, second, other) = (open("A"), open("A"), open("B"));
+        drop(open("A"));
+        assert_eq!(live.close("A"), 2);
+        assert!(ended(&first.1) && ended(&second.1));
+        assert!(!ended(&other.1));
+        let again = open("A");
+        assert!(!ended(&again.1));
+        assert_eq!(live.close("A"), 1);
+    }
+
+    fn in_paused_time<T>(test: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(test)
+    }
+
+    #[test]
+    fn adapter_discovery_ends_at_its_deadline() {
+        in_paused_time(async {
+            let soon = || tokio::time::Instant::now() + Duration::from_millis(30);
+            let started = tokio::time::Instant::now();
+            let stalled = probe_until(soon(), std::future::pending::<Result<()>>).await;
+            assert!(matches!(stalled, Err(Error::Protocol(_))));
+            let failing = probe_until(soon(), || async {
+                Err::<(), _>(Error::InvalidConfig("last error"))
+            })
+            .await;
+            assert!(matches!(failing, Err(Error::InvalidConfig("last error"))));
+            let late = probe_until(soon(), || async {
+                thread::sleep(Duration::from_millis(40));
+                Ok(())
+            })
+            .await;
+            assert!(late.is_err());
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert_eq!(
+                probe_until(soon(), || async { Ok(7) })
+                    .await
+                    .expect("prompt answer"),
+                7
+            );
+        });
     }
 }

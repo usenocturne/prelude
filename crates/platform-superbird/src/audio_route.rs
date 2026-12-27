@@ -1,11 +1,8 @@
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
-};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 use thiserror::Error;
+
+use crate::write_private_file;
 
 const MAXIMUM_STATE_BYTES: u64 = 128;
 
@@ -48,32 +45,8 @@ impl AudioRoutePreference {
     pub fn save(self, path: &Path) -> Result<(), AudioRouteStateError> {
         let directory = path.parent().ok_or(AudioRouteStateError::UnsafePath)?;
         fs::create_dir_all(directory).map_err(AudioRouteStateError::Io)?;
-        let temporary = temporary_path(path)?;
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            file.write_all(self.encode().as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&temporary, path)?;
-            fs::File::open(directory)?.sync_all()?;
-            Ok::<(), std::io::Error>(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result.map_err(AudioRouteStateError::Io)
+        write_private_file(path, self.encode().as_bytes()).map_err(AudioRouteStateError::Io)
     }
-}
-
-fn temporary_path(path: &Path) -> Result<PathBuf, AudioRouteStateError> {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or(AudioRouteStateError::UnsafePath)?;
-    Ok(path.with_file_name(format!(".{name}.tmp.{}", std::process::id())))
 }
 
 #[derive(Debug, Error)]

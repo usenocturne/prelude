@@ -644,9 +644,37 @@ impl Default for DaemonConfig {
     }
 }
 
+const INSTALLED_CONFIG_DIRECTORY: &str = "/etc/prelude";
+const MANAGED_STATE_DIRECTORY: &str = "/var/lib/prelude";
+
+fn is_inside(path: &Path, directory: &Path) -> bool {
+    let directories = [Some(directory.to_path_buf()), directory.canonicalize().ok()];
+    [std::path::absolute(path).ok(), path.canonicalize().ok()]
+        .into_iter()
+        .flatten()
+        .any(|path| {
+            directories
+                .iter()
+                .flatten()
+                .any(|directory| path.starts_with(directory))
+        })
+}
+
+fn parse_error(input: &str, span: Option<std::ops::Range<usize>>) -> Error {
+    let offset = span.map_or(0, |span| span.start).min(input.len());
+    Error::ConfigParse {
+        line: 1 + input.as_bytes()[..offset]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count(),
+        reason: "invalid syntax, an unknown field or a value of the wrong type",
+    }
+}
+
 impl DaemonConfig {
     pub fn from_toml(input: &str) -> Result<Self> {
-        let config: Self = toml::from_str(input)?;
+        let config: Self =
+            toml::from_str(input).map_err(|error| parse_error(input, error.span()))?;
         config.validate()?;
         Ok(config)
     }
@@ -657,7 +685,14 @@ impl DaemonConfig {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::from_toml(&input)
+        let config = Self::from_toml(&input)?;
+        let installed = Path::new(INSTALLED_CONFIG_DIRECTORY);
+        if config.state_dir != Path::new(MANAGED_STATE_DIRECTORY) && is_inside(path, installed) {
+            return Err(Error::Config(format!(
+                "the installed profile must keep state_dir = \"{MANAGED_STATE_DIRECTORY}\", which preludectl shares"
+            )));
+        }
+        Ok(config)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -666,9 +701,9 @@ impl DaemonConfig {
             ProjectionMode::Automatic | ProjectionMode::ExperimentalPrivateProtocol
         );
         let android_auto_enabled = self.projection.mode == ProjectionMode::Automatic;
-        if !(100..=60_000).contains(&self.usb.polling_interval_ms) {
+        if !(100..=10_000).contains(&self.usb.polling_interval_ms) {
             return Err(Error::Config(
-                "usb.polling_interval_ms must be within 100..=60000".to_owned(),
+                "usb.polling_interval_ms must be within 100..=10000".to_owned(),
             ));
         }
         self.wireless.validate()?;
@@ -907,6 +942,15 @@ impl DaemonConfig {
                 )));
             }
         }
+        if android_auto_enabled
+            && (!(250..=5_000).contains(&self.android_auto.ping_interval_ms)
+                || self.android_auto.ping_timeout_ms > 30_000)
+        {
+            return Err(Error::Config(
+                "automatic projection mode requires android_auto.ping_interval_ms within 250..=5000 and ping_timeout_ms of at most 30000"
+                    .to_owned(),
+            ));
+        }
         if self.android_auto.ping_interval_ms >= self.android_auto.ping_timeout_ms {
             return Err(Error::Config(
                 "Android Auto ping interval must be shorter than its timeout".to_owned(),
@@ -1097,7 +1141,7 @@ impl DaemonConfig {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[derive(Debug)]
@@ -1125,14 +1169,27 @@ mod tests {
         assert_eq!(config.platform.ui_rotation_degrees, 270);
     }
 
+    pub(crate) fn live_config(input: &str) -> Option<DaemonConfig> {
+        let parsed = DaemonConfig::from_toml(input);
+        if cfg!(feature = "linux-media") {
+            return Some(parsed.expect("live configuration"));
+        }
+        assert!(matches!(
+            parsed,
+            Err(Error::Config(message)) if message.contains("Linux production media feature")
+        ));
+        None
+    }
+
     #[test]
     fn packaged_image_configs_match_the_daemon_schema() {
-        for input in [
-            include_str!("../../../image/meta-prelude/recipes-core/prelude/files/config.toml"),
-            include_str!("../../../image/meta-prelude/recipes-core/prelude/files/config-dev.toml"),
-        ] {
-            DaemonConfig::from_toml(input).expect("packaged daemon configuration");
-        }
+        DaemonConfig::from_toml(include_str!(
+            "../../../image/meta-prelude/recipes-core/prelude/files/config.toml"
+        ))
+        .expect("packaged daemon configuration");
+        live_config(include_str!(
+            "../../../image/meta-prelude/recipes-core/prelude/files/config-dev.toml"
+        ));
     }
 
     #[test]
@@ -1203,7 +1260,10 @@ mod tests {
 
             [media.usb_dac]
         "#;
-        assert!(DaemonConfig::from_toml(input).is_ok());
+        assert_eq!(
+            DaemonConfig::from_toml(input).is_ok(),
+            cfg!(feature = "linux-media")
+        );
         assert!(
             DaemonConfig::from_toml(
                 &input.replace("enable_live_session = true", "enable_live_session = false")
@@ -1340,7 +1400,9 @@ mod tests {
             vendor_id = "1234"
             product_id = "5678"
         "#;
-        assert!(DaemonConfig::from_toml(input).is_ok());
+        if live_config(input).is_none() {
+            return;
+        }
         let automatic_dac = input
             .replace("            vendor_id = \"1234\"\n", "")
             .replace("            product_id = \"5678\"\n", "");
@@ -1394,7 +1456,9 @@ mod tests {
             vendor_id = "1234"
             product_id = "5678"
         "#;
-        let mut config = DaemonConfig::from_toml(input).expect("live AirPlay config");
+        let Some(mut config) = live_config(input) else {
+            return;
+        };
         config.platform.ui_rotation_degrees = 90;
         assert!(matches!(
             config.validate(),
@@ -1479,5 +1543,85 @@ mod tests {
             "[platform.ambient_light]\nnight_mode_on_darkness_percent = 40\nnight_mode_off_darkness_percent = 40"
         )
         .is_err());
+    }
+
+    #[test]
+    fn usb_polling_stays_inside_the_heartbeat_window() {
+        let mut config = DaemonConfig::default();
+        config.usb.polling_interval_ms = 10_000;
+        config.validate().expect("largest interval");
+        config.usb.polling_interval_ms = 60_000;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn automatic_mode_checks_ping_timing_before_a_worker_starts() {
+        let input =
+            include_str!("../../../image/meta-prelude/recipes-core/prelude/files/config.toml");
+        let mut config: DaemonConfig = toml::from_str(input).expect("packaged configuration");
+        config.projection.mode = ProjectionMode::Automatic;
+        config.iap2.enable_live_session = true;
+        config.airplay.enable_live_receiver = true;
+        config.android_auto.enable_live_session = true;
+        for (interval, timeout, accepted) in [
+            (5_000, 30_000, true),
+            (5_001, 30_000, false),
+            (5_000, 30_001, false),
+            (249, 1_000, false),
+        ] {
+            config.android_auto.ping_interval_ms = interval;
+            config.android_auto.ping_timeout_ms = timeout;
+            config.android_auto.session_io_timeout_ms = 100;
+            config.android_auto.usb_transfer_timeout_ms = 100;
+            let error = config.validate().err().map(|error| error.to_string());
+            let refused = error.is_some_and(|error| error.contains("ping_interval_ms within"));
+            assert_eq!(!refused, accepted, "{interval}/{timeout}");
+        }
+        let mut dormant = DaemonConfig::default();
+        dormant.android_auto.ping_interval_ms = 6_000;
+        dormant.android_auto.ping_timeout_ms = 40_000;
+        dormant.validate().expect("inactive settings");
+    }
+
+    #[test]
+    fn parse_errors_never_repeat_the_configuration() {
+        for input in [
+            "[wireless]\npassphrase = \"correct-horse",
+            "[wireless]\npassphrase = \"correct-horse\"\npassphrase = \"correct-horse\"",
+            "[wireless]\n\"correct-horse\" = 1",
+        ] {
+            let error = DaemonConfig::from_toml(input).expect_err("invalid configuration");
+            for text in [error.to_string(), format!("{error:?}")] {
+                assert!(!text.contains("correct-horse"), "{text}");
+                assert!(!text.contains("passphrase"), "{text}");
+            }
+        }
+        assert!(matches!(
+            DaemonConfig::from_toml("\n\nsurprise = true"),
+            Err(Error::ConfigParse { line: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn installed_profiles_are_recognized_through_links_and_relative_paths() {
+        let directory = tempfile::tempdir().expect("directory");
+        let installed = directory.path().join("installed");
+        fs::create_dir(&installed).expect("installed directory");
+        let profile = installed.join("config.toml");
+        fs::write(&profile, "").expect("profile");
+        let link = directory.path().join("link.toml");
+        std::os::unix::fs::symlink(&profile, &link).expect("link");
+        let outside = directory.path().join("outside.toml");
+        fs::write(&outside, "").expect("outside profile");
+        let linked_in = installed.join("linked.toml");
+        std::os::unix::fs::symlink(&outside, &linked_in).expect("inbound link");
+        assert!(is_inside(&profile, &installed));
+        assert!(is_inside(&link, &installed));
+        assert!(is_inside(&linked_in, &installed));
+        assert!(is_inside(
+            &directory.path().join("installed/../installed/config.toml"),
+            &installed
+        ));
+        assert!(!is_inside(&outside, &installed));
     }
 }

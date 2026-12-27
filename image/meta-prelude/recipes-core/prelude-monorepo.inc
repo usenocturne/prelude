@@ -6,7 +6,6 @@ PRELUDE_MONOREPO_SRCREV ?= ""
 
 SRC_URI = "${PRELUDE_MONOREPO_SRC_URI}"
 SRCREV = "${PRELUDE_MONOREPO_SRCREV}"
-S = "${WORKDIR}/git"
 
 python () {
     if not d.getVar("EXTERNALSRC") and not d.getVar("PRELUDE_MONOREPO_SRC_URI"):

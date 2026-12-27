@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::{self, Read, Write},
-    net::{Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6, TcpListener, UdpSocket},
+    net::{Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket},
     num::NonZeroU16,
     path::Path,
     sync::{Arc, Mutex, mpsc},
@@ -34,7 +34,7 @@ use platform_superbird::{
 use platform_superbird::{LinuxInputBackend, LinuxInputConfig, LinuxInputTerminal};
 use prelude_control::{
     AirPlayEvent, ControlEvent, ControlEventDecoder, InputWireSession, KnobButton, MediaButton,
-    MonotonicTimestamp, TelephonyButton, TouchAction,
+    MonotonicTimestamp, TOUCH_CONTACTS, TelephonyButton, TouchAction,
 };
 
 #[cfg(all(target_os = "linux", feature = "linux-media"))]
@@ -104,8 +104,8 @@ impl MediaController {
         Ok(())
     }
 
-    fn record(&self) -> Result<bool, String> {
-        Ok(true)
+    fn record(&self) -> Result<(), String> {
+        Ok(())
     }
 
     fn set_ducking(
@@ -166,6 +166,8 @@ const MAXIMUM_PENDING_EVENT_RESPONSES: usize = 256;
 const RECORD_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const PEER_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+const MAXIMUM_DEVICE_WAIT: Duration = Duration::from_millis(250);
+const MAXIMUM_KEEP_ALIVES_PER_DRAIN: usize = 64;
 const TENTATIVE_ADDRESS_WAIT: Duration = Duration::from_secs(3);
 const TENTATIVE_ADDRESS_POLL: Duration = Duration::from_millis(100);
 
@@ -422,6 +424,8 @@ struct BoundPorts {
     event: Option<TcpListener>,
     event_port: NonZeroU16,
     keep_alive: UdpSocket,
+    keep_alive_negotiated: bool,
+    control_peer: Option<SocketAddrV6>,
     available_screen: VecDeque<TcpListener>,
     available_audio: VecDeque<(UdpSocket, UdpSocket)>,
     streams: BTreeMap<StreamKey, BoundStreamSockets>,
@@ -470,6 +474,8 @@ impl BoundPorts {
             event: Some(event),
             event_port,
             keep_alive,
+            keep_alive_negotiated: false,
+            control_peer: None,
             available_screen,
             available_audio,
             streams: BTreeMap::new(),
@@ -585,13 +591,15 @@ impl BoundPorts {
 
 impl PortProvider for BoundPorts {
     fn session_ports(&mut self, timing: &TimingDescriptor) -> prelude_net::Result<SessionPorts> {
+        let keep_alive_port = timing
+            .low_power_keepalive
+            .then(|| socket_port(self.keep_alive.local_addr()))
+            .transpose()?;
+        self.keep_alive_negotiated = keep_alive_port.is_some();
         Ok(SessionPorts {
             timing_port: self.timing_port,
             event_port: self.event_port,
-            keep_alive_port: timing
-                .low_power_keepalive
-                .then(|| socket_port(self.keep_alive.local_addr()))
-                .transpose()?,
+            keep_alive_port,
         })
     }
 
@@ -702,11 +710,30 @@ impl SharedBoundPorts {
         };
         let mut datagram = [0_u8; 64];
         let mut received = false;
-        while ports.keep_alive.recv(&mut datagram).is_ok() {
-            received = true;
+        for _ in 0..MAXIMUM_KEEP_ALIVES_PER_DRAIN {
+            let Ok((_, source)) = ports.keep_alive.recv_from(&mut datagram) else {
+                break;
+            };
+            received |= ports.keep_alive_negotiated
+                && ports
+                    .control_peer
+                    .is_some_and(|peer| is_same_endpoint(source, peer));
         }
         received
     }
+
+    fn set_control_peer(&self, peer: SocketAddrV6) -> Result<(), String> {
+        self.0
+            .lock()
+            .map_err(|_| "AirPlay socket owner lock is poisoned".to_owned())?
+            .control_peer = Some(peer);
+        Ok(())
+    }
+}
+
+fn is_same_endpoint(source: SocketAddr, peer: SocketAddrV6) -> bool {
+    matches!(source, SocketAddr::V6(source)
+        if source.ip() == peer.ip() && source.scope_id() == peer.scope_id())
 }
 
 impl PortProvider for SharedBoundPorts {
@@ -849,7 +876,7 @@ impl AirPlayRuntime {
         let setup_code = read_setup_code(setup_path)?;
         let input_backend: Option<Box<dyn LiveInputSource>> = if config.enable_live_input {
             let input_config = LinuxInputConfig {
-                poll_interval: Duration::from_millis(config.input_poll_interval_ms),
+                poll_interval: device_wait(config.input_poll_interval_ms),
                 ..LinuxInputConfig::default()
             };
             Some(Box::new(
@@ -975,7 +1002,7 @@ impl AirPlayRuntime {
         let io_timeout = Duration::from_millis(config.control_io_timeout_ms);
         let event_read_timeout = bounded_event_read_timeout(
             io_timeout,
-            input_declared.then(|| Duration::from_millis(config.input_poll_interval_ms)),
+            input_declared.then(|| device_wait(config.input_poll_interval_ms)),
         );
         let (event_key_sender, event_key_receiver) = mpsc::sync_channel(1);
         let event_progress = Arc::clone(&progress);
@@ -1236,15 +1263,11 @@ fn run_listener<S: MfiSigner>(
                 if let Some(media) = media.as_ref() {
                     media.set_peer(peer)?;
                 }
+                ports.set_control_peer(peer)?;
                 stream
                     .set_nonblocking(false)
                     .map_err(|error| format!("configuring the AirPlay socket failed: {error}"))?;
-                stream
-                    .set_read_timeout(Some(io_timeout))
-                    .map_err(|error| format!("setting AirPlay read timeout failed: {error}"))?;
-                stream
-                    .set_write_timeout(Some(io_timeout))
-                    .map_err(|error| format!("setting AirPlay write timeout failed: {error}"))?;
+                set_control_timeouts(&stream, io_timeout)?;
                 set_stage(progress, AirPlayStage::Connected);
                 let mut video = VideoSession::new(
                     event_command_sender.clone(),
@@ -1296,7 +1319,6 @@ fn run_control_connection<S: MfiSigner, W: Read + Write>(
     let mut cipher: Option<ControlCipher> = None;
     let mut input = [0_u8; 16 * 1024];
     let mut control_events = ControlEventDecoder::default();
-    let mut screen_stream_ready = false;
     let mut recording_requested = false;
     let mut data_channels =
         DataChannels::new(event_command_sender.clone(), Arc::clone(iap2_tunnel));
@@ -1427,23 +1449,18 @@ fn run_control_connection<S: MfiSigner, W: Read + Write>(
                 rejection,
                 "handled AirPlay RTSP request"
             );
-            prepare_media_output(
+            let recording_started = prepare_media_output(
                 receiver,
                 ports,
                 &output.events,
                 media,
                 &mut control_events,
-                &mut screen_stream_ready,
                 &mut recording_requested,
                 &mut data_channels,
                 progress,
             )?;
             video.handle(&output.events);
-            if !recording_reached
-                && progress
-                    .lock()
-                    .is_ok_and(|progress| progress.stage == AirPlayStage::Recording)
-            {
+            if recording_started && !recording_reached {
                 recording_reached = true;
                 first_video = media.map(|media| {
                     (
@@ -1467,8 +1484,12 @@ fn run_control_connection<S: MfiSigner, W: Read + Write>(
                 event_key_sender,
                 progress,
             )?;
-            if matches!(receiver.state(), ReceiverState::Teardown) {
-                return Ok(());
+            match receiver.state() {
+                ReceiverState::Teardown => return Ok(()),
+                ReceiverState::Failed => {
+                    return Err("the AirPlay receiver rejected the session".to_owned());
+                }
+                _ => {}
             }
         }
     }
@@ -1573,11 +1594,10 @@ fn prepare_media_output<S: MfiSigner>(
     events: &[ReceiverEvent],
     media: Option<&MediaController>,
     control_decoder: &mut ControlEventDecoder,
-    screen_stream_ready: &mut bool,
     recording_requested: &mut bool,
     data_channels: &mut DataChannels,
     progress: &SharedProgress,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     for event in events {
         match event {
             ReceiverEvent::StreamNegotiated {
@@ -1677,7 +1697,6 @@ fn prepare_media_output<S: MfiSigner>(
                 })
                 .transpose()?;
                 media.start_stream(stream.clone(), sockets, output_key, input_key)?;
-                *screen_stream_ready |= matches!(stream, StreamDescriptor::Screen(_));
             }
             ReceiverEvent::RecordingStarted => {
                 *recording_requested = true;
@@ -1740,13 +1759,11 @@ fn prepare_media_output<S: MfiSigner>(
                 tracing::warn!(reason, "AirPlay receiver rejected the session");
                 data_channels.close_all();
                 require_media(media)?.teardown(streams.clone())?;
-                *screen_stream_ready = false;
                 *recording_requested = false;
             }
             ReceiverEvent::SessionTornDown => {
                 data_channels.close_all();
                 require_media(media)?.teardown(Vec::new())?;
-                *screen_stream_ready = false;
                 *recording_requested = false;
             }
             ReceiverEvent::Flushed(point) => {
@@ -1761,19 +1778,23 @@ fn prepare_media_output<S: MfiSigner>(
             | ReceiverEvent::KeepAlive => {}
         }
     }
-    if *recording_requested && *screen_stream_ready {
-        let recording = require_media(media)?.record()?;
-        if let Ok(mut current) = progress.lock() {
-            current.media_recording = recording;
-            if recording {
-                current.stage = AirPlayStage::Recording;
-            }
-        }
-        if recording {
-            *recording_requested = false;
-        }
+    if !recording_can_start(*recording_requested, receiver.active_streams()) {
+        return Ok(false);
     }
-    Ok(())
+    require_media(media)?.record()?;
+    *recording_requested = false;
+    if let Ok(mut current) = progress.lock() {
+        current.media_recording = true;
+        current.stage = AirPlayStage::Recording;
+    }
+    Ok(true)
+}
+
+fn recording_can_start<'a>(
+    requested: bool,
+    mut active_streams: impl Iterator<Item = &'a StreamDescriptor>,
+) -> bool {
+    requested && active_streams.any(|stream| matches!(stream, StreamDescriptor::Screen(_)))
 }
 
 fn require_media(media: Option<&MediaController>) -> Result<&MediaController, String> {
@@ -1899,7 +1920,20 @@ fn bounded_event_read_timeout(
     control_io_timeout: Duration,
     input_poll_interval: Option<Duration>,
 ) -> Duration {
-    input_poll_interval.map_or(control_io_timeout, |poll| control_io_timeout.min(poll))
+    control_io_timeout.min(input_poll_interval.unwrap_or(MAXIMUM_DEVICE_WAIT))
+}
+
+fn device_wait(milliseconds: u64) -> Duration {
+    Duration::from_millis(milliseconds.max(1)).min(MAXIMUM_DEVICE_WAIT)
+}
+
+fn set_control_timeouts(stream: &TcpStream, io_timeout: Duration) -> Result<(), String> {
+    stream
+        .set_read_timeout(Some(io_timeout.min(MAXIMUM_DEVICE_WAIT)))
+        .map_err(|error| format!("setting AirPlay read timeout failed: {error}"))?;
+    stream
+        .set_write_timeout(Some(io_timeout))
+        .map_err(|error| format!("setting AirPlay write timeout failed: {error}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1957,6 +1991,7 @@ fn run_event_connection_with_ambient<S: Read + Write>(
     }
     let mut read_buffer = [0_u8; 16 * 1024];
     let mut input_suppressed_last = false;
+    let mut captured = CapturedInput::default();
     loop {
         #[cfg(all(target_os = "linux", feature = "linux-media"))]
         let input_suppressed = display.is_some_and(|display| display.host_ui_active());
@@ -1967,6 +2002,7 @@ fn run_event_connection_with_ambient<S: Read + Write>(
                 stream,
                 &mut cipher,
                 &mut wire,
+                &mut captured,
                 &mut pending_responses,
                 last_timestamp,
             )?;
@@ -1986,6 +2022,7 @@ fn run_event_connection_with_ambient<S: Read + Write>(
                     media,
                     presets,
                     input_suppressed,
+                    &mut captured,
                 )?;
             }
             send_forced_releases(
@@ -2064,6 +2101,7 @@ fn run_event_connection_with_ambient<S: Read + Write>(
                     stream,
                     &mut cipher,
                     &mut wire,
+                    &mut captured,
                     &mut pending_responses,
                     last_timestamp,
                 )?;
@@ -2080,6 +2118,7 @@ fn run_event_connection_with_ambient<S: Read + Write>(
                 media,
                 presets,
                 input_suppressed,
+                &mut captured,
             )?;
             if let Some(terminal) = terminal {
                 send_forced_releases(
@@ -2103,13 +2142,83 @@ fn run_event_connection_with_ambient<S: Read + Write>(
     }
 }
 
+#[derive(Debug, Default)]
+struct CapturedInput {
+    touches: [bool; TOUCH_CONTACTS],
+    back: bool,
+    select: bool,
+    siri: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldPhase {
+    Press,
+    Move,
+    Release,
+}
+
+impl HoldPhase {
+    const fn pressed(pressed: bool) -> Self {
+        if pressed { Self::Press } else { Self::Release }
+    }
+}
+
+impl CapturedInput {
+    fn capture_held(&mut self, wire: &InputWireSession) {
+        for (contact, captured) in (0..).zip(&mut self.touches) {
+            *captured |= wire.touch_held(contact);
+        }
+        self.back |= wire.knob_held(KnobButton::Back);
+        self.select |= wire.knob_held(KnobButton::Select);
+        self.siri |= wire.siri_held();
+    }
+
+    fn admits(&mut self, input: &PlatformInputEventKind, suppressed: bool) -> bool {
+        let (captured, phase) = match input {
+            PlatformInputEventKind::Touch {
+                contact_id, phase, ..
+            } => {
+                let Some(captured) = self.touches.get_mut(usize::from(*contact_id)) else {
+                    return !suppressed;
+                };
+                let phase = match phase {
+                    TouchInputPhase::Down => HoldPhase::Press,
+                    TouchInputPhase::Move => HoldPhase::Move,
+                    TouchInputPhase::Up => HoldPhase::Release,
+                };
+                (captured, phase)
+            }
+            PlatformInputEventKind::KnobButton { button, pressed } => (
+                match button {
+                    KnobInputButton::Back => &mut self.back,
+                    KnobInputButton::Select => &mut self.select,
+                },
+                HoldPhase::pressed(*pressed),
+            ),
+            PlatformInputEventKind::SiriButton { pressed } => {
+                (&mut self.siri, HoldPhase::pressed(*pressed))
+            }
+            _ => return !suppressed,
+        };
+        let forwarded = !suppressed && (phase == HoldPhase::Press || !*captured);
+        match phase {
+            HoldPhase::Press => *captured = suppressed,
+            HoldPhase::Release => *captured = false,
+            HoldPhase::Move => {}
+        }
+        forwarded
+    }
+}
+
 fn send_modal_input_releases<W: Write>(
     stream: &mut W,
     cipher: &mut EventChannelCipher,
     wire: &mut InputWireSession,
+    captured: &mut CapturedInput,
     pending_responses: &mut BTreeSet<u32>,
     timestamp: MonotonicTimestamp,
 ) -> Result<(), String> {
+    captured.capture_held(wire);
     let releases = wire.release_all(timestamp).map_err(|error| {
         format!("encoding CarPlay host-settings input releases failed: {error}")
     })?;
@@ -2295,9 +2404,10 @@ fn process_input_batch<W: Write>(
     media: Option<&MediaController>,
     presets: &PresetBindings,
     input_suppressed: bool,
+    captured: &mut CapturedInput,
 ) -> Result<(), String> {
     for input in batch.events {
-        if input_suppressed {
+        if !captured.admits(&input.kind, input_suppressed) {
             continue;
         }
         *last_timestamp = MonotonicTimestamp(input.timestamp.0.max(last_timestamp.0));
@@ -2348,6 +2458,14 @@ enum PresetInput {
 }
 
 impl PresetInput {
+    fn is_held(self, wire: &InputWireSession) -> bool {
+        match self {
+            Self::Knob(button) => wire.knob_held(button),
+            Self::Siri => wire.siri_held(),
+            Self::Media(_) | Self::Telephony(_) => false,
+        }
+    }
+
     fn encode(
         self,
         wire: &mut InputWireSession,
@@ -2427,6 +2545,9 @@ fn encode_platform_input(
                 PresetAction::AnswerCall => PresetInput::Telephony(TelephonyButton::HookSwitch),
                 PresetAction::EndCall => PresetInput::Telephony(TelephonyButton::Drop),
             };
+            if control.is_held(wire) {
+                return Ok(InputDisposition::Ignore);
+            }
             let mut staged = wire.clone();
             let pressed = control
                 .encode(&mut staged, true, timestamp)
@@ -3215,7 +3336,6 @@ mod tests {
         ];
         let media = MediaController::responding_for_test();
         let mut decoder = ControlEventDecoder::default();
-        let mut screen_stream_ready = false;
         let mut recording_requested = false;
         prepare_media_output(
             &receiver,
@@ -3223,7 +3343,6 @@ mod tests {
             &events,
             Some(&media),
             &mut decoder,
-            &mut screen_stream_ready,
             &mut recording_requested,
             &mut detached_data_channels(),
             &progress(),
@@ -3302,7 +3421,6 @@ mod tests {
             decoder
                 .decode(&encode_command("modesChanged", modes(1)))
                 .expect("initial speech state");
-            let mut screen_stream_ready = false;
             let mut recording_requested = false;
             prepare_media_output(
                 &receiver,
@@ -3310,7 +3428,6 @@ mod tests {
                 &[ReceiverEvent::CommandReceived(body.clone())],
                 Some(&media),
                 &mut decoder,
-                &mut screen_stream_ready,
                 &mut recording_requested,
                 &mut detached_data_channels(),
                 &progress(),
@@ -3321,7 +3438,6 @@ mod tests {
                 "rejection must preserve speech state"
             );
             assert!(media.ducking_events().is_empty());
-            assert!(!screen_stream_ready);
             assert!(!recording_requested);
 
             let mut duck = Dictionary::new();
@@ -3338,7 +3454,6 @@ mod tests {
                 &events,
                 Some(&media),
                 &mut decoder,
-                &mut screen_stream_ready,
                 &mut recording_requested,
                 &mut detached_data_channels(),
                 &progress(),
@@ -4762,6 +4877,7 @@ mod tests {
             Some(&media),
             &PresetBindings::default(),
             false,
+            &mut CapturedInput::default(),
         )
         .expect("preset batch");
 
@@ -4834,6 +4950,7 @@ mod tests {
             Some(&media),
             &PresetBindings::default(),
             true,
+            &mut CapturedInput::default(),
         )
         .expect("suppressed input batch");
 
@@ -4999,5 +5116,263 @@ mod tests {
             AirPlayStage::Stopped
         );
         TcpListener::bind(address).expect("listener released after joined worker");
+    }
+
+    fn knob(timestamp: u64, button: KnobInputButton, pressed: bool) -> PlatformInputEvent {
+        PlatformInputEvent {
+            timestamp: MonotonicMicros(timestamp),
+            kind: PlatformInputEventKind::KnobButton { button, pressed },
+        }
+    }
+
+    fn siri(timestamp: u64, pressed: bool) -> PlatformInputEvent {
+        PlatformInputEvent {
+            timestamp: MonotonicMicros(timestamp),
+            kind: PlatformInputEventKind::SiriButton { pressed },
+        }
+    }
+
+    #[test]
+    fn input_held_across_the_settings_overlay_never_reaches_carplay_as_a_lone_release() {
+        let (keys, _) = event_cipher_pair();
+        let mut cipher = EventChannelCipher::new(keys).expect("accessory cipher");
+        let mut wire = InputWireSession::new();
+        let mut captured = CapturedInput::default();
+        let mut pending = BTreeSet::new();
+        let mut last_timestamp = MonotonicTimestamp(0);
+        let shared = progress();
+        let mut feed = |wire: &mut InputWireSession,
+                        captured: &mut CapturedInput,
+                        events: Vec<PlatformInputEvent>,
+                        suppressed: bool| {
+            process_input_batch(
+                &mut Vec::new(),
+                &mut cipher,
+                wire,
+                LiveInputBatch {
+                    events,
+                    terminal: None,
+                },
+                &mut pending,
+                &mut last_timestamp,
+                &shared,
+                None,
+                &PresetBindings::default(),
+                suppressed,
+                captured,
+            )?;
+            Ok::<_, String>(wire.event_sequence())
+        };
+        let presses = |at| {
+            vec![
+                touch(at, TouchInputPhase::Down),
+                knob(at, KnobInputButton::Back, true),
+                knob(at, KnobInputButton::Select, true),
+                siri(at, true),
+            ]
+        };
+        let releases = |at| {
+            vec![
+                touch(at, TouchInputPhase::Move),
+                touch(at, TouchInputPhase::Up),
+                knob(at, KnobInputButton::Back, false),
+                knob(at, KnobInputButton::Select, false),
+                siri(at, false),
+            ]
+        };
+
+        feed(&mut wire, &mut captured, presses(1), true).expect("pressed in settings");
+        let quiet = feed(&mut wire, &mut captured, releases(2), false).expect("released outside");
+        assert_eq!(quiet, 0);
+        let gesture = feed(&mut wire, &mut captured, presses(3), false).expect("fresh gesture");
+        assert_eq!(gesture, 4);
+
+        captured.capture_held(&wire);
+        wire.release_all(MonotonicTimestamp(4)).expect("forced");
+        let forced = wire.event_sequence();
+        assert_eq!(
+            feed(&mut wire, &mut captured, releases(5), false),
+            Ok(forced),
+            "a control released on entry stays quiet"
+        );
+        assert!(feed(&mut wire, &mut captured, releases(6), false).is_err());
+    }
+
+    #[test]
+    fn a_preset_cannot_press_a_control_that_is_already_held() {
+        let presets = PresetBindings::default();
+        presets.set([
+            PresetAction::Back,
+            PresetAction::VoiceAssistant,
+            PresetAction::None,
+            PresetAction::None,
+        ]);
+        let mut wire = InputWireSession::new();
+        let click = |at, preset| PlatformInputEvent {
+            timestamp: MonotonicMicros(at),
+            kind: PlatformInputEventKind::Local(LocalInputAction::Preset(preset)),
+        };
+        for held in [knob(1, KnobInputButton::Back, true), siri(1, true)] {
+            encode_platform_input(&mut wire, held, &presets).expect("held");
+        }
+        let sequence = wire.event_sequence();
+        for preset in [LocalPreset::ONE, LocalPreset::TWO] {
+            assert!(matches!(
+                encode_platform_input(&mut wire, click(2, preset), &presets),
+                Ok(InputDisposition::Ignore)
+            ));
+        }
+        assert_eq!(wire.event_sequence(), sequence);
+        for released in [knob(3, KnobInputButton::Back, false), siri(3, false)] {
+            encode_platform_input(&mut wire, released, &presets).expect("released");
+        }
+        for preset in [LocalPreset::ONE, LocalPreset::TWO] {
+            assert!(matches!(
+                encode_platform_input(&mut wire, click(4, preset), &presets),
+                Ok(InputDisposition::CarPlay {
+                    second: Some(_),
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn recording_needs_a_record_request_and_a_live_screen() {
+        let screen = |kind| {
+            StreamDescriptor::Screen(ScreenDescriptor {
+                kind,
+                connection_id: 1,
+            })
+        };
+        let audio = StreamDescriptor::Audio(prelude_net::AudioDescriptor {
+            kind: prelude_net::AudioStreamKind::Main,
+            connection_id: 2,
+            audio_type: "default".to_owned(),
+            audio_format: 0x8000,
+            audio_latency_ms: None,
+            frames_per_packet: None,
+            microphone: None,
+        });
+        let main = screen(ScreenKind::Main);
+        assert!(!recording_can_start(true, [].iter()));
+        assert!(!recording_can_start(true, [audio.clone()].iter()));
+        assert!(!recording_can_start(false, [main.clone()].iter()));
+        assert!(recording_can_start(true, [main.clone()].iter()));
+        assert!(recording_can_start(true, [audio, main].iter()));
+    }
+
+    #[test]
+    fn only_negotiated_keep_alives_from_the_control_peer_count() {
+        let bound = ScopedBindAddress::test_loopback();
+        let mut ports = SharedBoundPorts::new(BoundPorts::bind(&bound).expect("ports"));
+        let target = {
+            let owner = ports.0.lock().expect("owner");
+            owner.keep_alive.local_addr().expect("keep-alive address")
+        };
+        let sender = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).expect("sender");
+        let heard = |ports: &SharedBoundPorts, sender: &UdpSocket| {
+            sender.send_to(b"alive", target).expect("send");
+            thread::sleep(Duration::from_millis(20));
+            ports.drain_keep_alive()
+        };
+        let peer = |address: &str, scope_id| {
+            SocketAddrV6::new(address.parse().expect("address"), 7_000, 0, scope_id)
+        };
+        ports.set_control_peer(peer("::1", 0)).expect("peer");
+        assert!(!heard(&ports, &sender), "the port was not negotiated");
+        ports
+            .session_ports(&TimingDescriptor {
+                peer_timing_port: None,
+                low_power_keepalive: true,
+                peer: prelude_net::PeerIdentity {
+                    name: None,
+                    device_id: None,
+                    wifi_mac_address: None,
+                    model: None,
+                },
+                offered_features: Vec::new(),
+            })
+            .expect("session ports");
+        assert!(heard(&ports, &sender));
+        let another_port = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).expect("another port");
+        assert!(heard(&ports, &another_port));
+        for stranger in [peer("fe80::2", 0), peer("::1", 7)] {
+            ports.set_control_peer(stranger).expect("peer");
+            assert!(!heard(&ports, &sender));
+        }
+    }
+
+    #[test]
+    fn device_waits_stay_short_whatever_is_configured() {
+        for (configured, expected) in [(1, 1), (20, 20), (100, 100), (1_001, 250), (60_000, 250)] {
+            let wait = device_wait(configured);
+            assert_eq!(wait, Duration::from_millis(expected));
+            assert_eq!(
+                bounded_event_read_timeout(Duration::from_secs(60), Some(wait)),
+                wait
+            );
+        }
+        assert_eq!(
+            bounded_event_read_timeout(Duration::from_secs(60), None),
+            MAXIMUM_DEVICE_WAIT
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
+        let stream = TcpStream::connect(listener.local_addr().expect("address")).expect("stream");
+        for (configured, read) in [(20, 20), (60_000, 250)] {
+            let configured = Duration::from_millis(configured);
+            set_control_timeouts(&stream, configured).expect("timeouts");
+            assert_eq!(
+                stream.read_timeout().expect("read"),
+                Some(Duration::from_millis(read))
+            );
+            assert_eq!(stream.write_timeout().expect("write"), Some(configured));
+        }
+    }
+
+    #[test]
+    fn a_fatally_rejected_session_ends_after_its_response() {
+        let temporary = TempDir::new().expect("temporary");
+        let store = Arc::new(PairingStore::open(temporary.path()).expect("store"));
+        let identity = Arc::new(store.load_or_create_identity().expect("identity"));
+        let info =
+            InfoPayload::from_dictionary(Dictionary::new(), PlistLimits::default()).expect("info");
+        let mut receiver = AirPlayReceiver::new(
+            ReceiverConfig::new("2468", identity.pairing_id(), info),
+            store,
+            identity,
+            FixedSigner,
+        )
+        .expect("receiver");
+        let mut ports = SharedBoundPorts::new(
+            BoundPorts::bind(&ScopedBindAddress::test_loopback()).expect("ports"),
+        );
+        let (key_sender, _key_receiver) = mpsc::sync_channel(1);
+        let (command_sender, _command_receiver) = mpsc::sync_channel(1);
+        let requests = "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n\
+                        RECORD rtsp://x/1 RTSP/1.0\r\nCSeq: 2\r\n\r\n\
+                        OPTIONS * RTSP/1.0\r\nCSeq: 3\r\n\r\n";
+        let mut io = ScriptedIo {
+            read: Cursor::new(requests.as_bytes().to_vec()),
+            written: Vec::new(),
+        };
+        let error = run_control_connection(
+            &mut io,
+            &mut receiver,
+            &mut ports,
+            &key_sender,
+            &command_sender,
+            &SharedIap2Tunnel::default(),
+            &progress(),
+            &CancellationToken::default(),
+            Some(&MediaController::responding_for_test()),
+            &mut VideoSession::new(command_sender.clone(), None, 0),
+        )
+        .expect_err("the rejection ends the session");
+        assert_eq!(error, "the AirPlay receiver rejected the session");
+        let written = String::from_utf8(io.written).expect("ASCII responses");
+        assert!(written.contains("cseq: 1\r\n"));
+        assert!(written.contains("cseq: 2\r\n"), "the refusal was sent");
+        assert!(!written.contains("cseq: 3\r\n"));
     }
 }

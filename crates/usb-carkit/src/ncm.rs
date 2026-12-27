@@ -79,6 +79,10 @@ impl Ntb16 {
         let mut pointer = ndp_offset + NDP16_HEADER_LEN;
         let ndp_end = ndp_offset + ndp_length;
         let mut terminated = false;
+        let mut payload_left = block
+            .len()
+            .saturating_sub(NTH16_LEN)
+            .saturating_sub(ndp_length);
         while pointer + DATAGRAM_POINTER_LEN <= ndp_end {
             let index = usize::from(read_u16(block, pointer)?);
             let length = usize::from(read_u16(block, pointer + 2)?);
@@ -98,6 +102,9 @@ impl Ntb16 {
                     "NDP16 datagram overlaps its pointer table".to_owned(),
                 ));
             }
+            payload_left = payload_left.checked_sub(length).ok_or_else(|| {
+                Error::InvalidNtb("NDP16 datagrams exceed the block payload".to_owned())
+            })?;
             frames.push(NcmFrame::new(block[range].to_vec())?);
         }
         if !terminated {
@@ -341,6 +348,40 @@ mod tests {
         assert_eq!(index % 8, 3);
         assert!(matches!(
             encoder.encode(&[frame.clone(), frame]),
+            Err(Error::InvalidNtb(_))
+        ));
+    }
+
+    fn block_with_pointers(payload: &[u8], pointers: &[(usize, usize)]) -> Vec<u8> {
+        let ndp_offset = NTH16_LEN + payload.len();
+        let ndp_length = NDP16_HEADER_LEN + (pointers.len() + 1) * DATAGRAM_POINTER_LEN;
+        let half = |value: usize| u16::try_from(value).expect("16-bit field").to_le_bytes();
+        let mut block = NCM_NTH16_SIGNATURE.to_le_bytes().to_vec();
+        block.extend(half(NTH16_LEN));
+        block.extend(half(0));
+        block.extend(half(ndp_offset + ndp_length));
+        block.extend(half(ndp_offset));
+        block.extend(payload);
+        block.extend(NCM_NDP16_SIGNATURE.to_le_bytes());
+        block.extend(half(ndp_length));
+        block.extend(half(0));
+        for &(index, length) in pointers {
+            block.extend(half(index));
+            block.extend(half(length));
+        }
+        block.extend([0; DATAGRAM_POINTER_LEN]);
+        block
+    }
+
+    #[test]
+    fn repeated_pointers_cannot_amplify_the_block() {
+        let payload = [1, 2, 3, 4, 5, 6, 7, 8];
+        let reversed = Ntb16::parse(&block_with_pointers(&payload, &[(16, 4), (12, 4)]))
+            .expect("disjoint pointers in any order");
+        assert_eq!(reversed.frames[0].as_bytes(), [5, 6, 7, 8]);
+        assert_eq!(reversed.frames[1].as_bytes(), [1, 2, 3, 4]);
+        assert!(matches!(
+            Ntb16::parse(&block_with_pointers(&payload, &[(12, 8); 200])),
             Err(Error::InvalidNtb(_))
         ));
     }

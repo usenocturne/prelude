@@ -5,6 +5,7 @@ use crate::{
 
 const EVENT_CONTENT_TYPE: &str = "application/x-apple-binary-plist";
 const MAXIMUM_EVENT_BODY: usize = 4096;
+pub const MAXIMUM_IAP_MESSAGE: usize = 3998;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MonotonicTimestamp(pub u64);
@@ -338,6 +339,20 @@ impl InputWireSession {
 
     pub const fn is_torn_down(&self) -> bool {
         self.torn_down
+    }
+
+    pub fn touch_held(&self, contact_id: u8) -> bool {
+        self.touches
+            .get(usize::from(contact_id))
+            .is_some_and(Option::is_some)
+    }
+
+    pub const fn knob_held(&self, button: KnobButton) -> bool {
+        self.knob_buttons[knob_button_index(button)]
+    }
+
+    pub const fn siri_held(&self) -> bool {
+        self.siri_down
     }
 
     pub fn touch(
@@ -1165,5 +1180,18 @@ mod tests {
             AirPlayEventKind::Siri(SiriAction::ButtonUp)
         ));
         assert!(!session.is_torn_down());
+    }
+
+    #[test]
+    fn the_largest_iap_message_exactly_fills_an_event_body() {
+        let event = EventChannelEncoder::default()
+            .encode_iap_message(&[0; MAXIMUM_IAP_MESSAGE], MonotonicTimestamp(1))
+            .expect("largest message");
+        assert_eq!(event.body.len(), MAXIMUM_EVENT_BODY);
+        assert!(matches!(
+            EventChannelEncoder::default()
+                .encode_iap_message(&[0; MAXIMUM_IAP_MESSAGE + 1], MonotonicTimestamp(1)),
+            Err(Error::MessageTooLarge { .. })
+        ));
     }
 }

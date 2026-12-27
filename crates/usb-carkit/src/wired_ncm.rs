@@ -7,14 +7,13 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "linux")]
 use std::{
     process::{Command, Stdio},
     thread::JoinHandle,
-    time::Instant,
 };
 
 #[cfg(target_os = "linux")]
@@ -915,7 +914,9 @@ impl RusbNcmTransport {
     fn open(
         candidate: &IphoneCandidate,
         association: &UsbAssociation,
+        expected_descriptors: &NcmDescriptorSet,
         timeout: Duration,
+        cancellation: &CancellationToken,
     ) -> Result<(Self, [u8; 6])> {
         if candidate.active_configuration != Some(6) {
             return Err(Error::NotReady {
@@ -957,6 +958,8 @@ impl RusbNcmTransport {
             });
         }
         let descriptors = discover_ncm_descriptors(&configuration)?;
+        verify_descriptors(&descriptors, expected_descriptors)?;
+        cancellation.check("claiming the iPhone network interfaces")?;
         for interface in [descriptors.control_interface, descriptors.data_interface] {
             match handle.kernel_driver_active(interface) {
                 Ok(false) => {}
@@ -1138,6 +1141,61 @@ impl NcmUsbTransport for RusbNcmTransport {
                 .write_bulk(self.descriptors.bulk_out, &[], timeout)?;
         }
         Ok(())
+    }
+}
+
+fn verify_descriptors(live: &NcmDescriptorSet, expected: &NcmDescriptorSet) -> Result<()> {
+    if live == expected {
+        Ok(())
+    } else {
+        Err(Error::IdentityChanged {
+            stage: "revalidating the NCM descriptors before claim",
+        })
+    }
+}
+
+fn poll_until<T>(
+    mut probe: impl FnMut() -> Result<Option<T>>,
+    timeout: Duration,
+    poll_interval: Duration,
+    cancellation: &CancellationToken,
+) -> Result<Option<T>> {
+    let started = Instant::now();
+    loop {
+        let found = probe()?;
+        cancellation.check("waiting for the iPhone network driver")?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        thread::sleep(poll_interval.min(remaining));
+    }
+}
+
+struct RaisedLink<F: FnMut()> {
+    restore: Option<F>,
+}
+
+impl<F: FnMut()> RaisedLink<F> {
+    fn new(was_up: bool, restore: F) -> Self {
+        Self {
+            restore: (!was_up).then_some(restore),
+        }
+    }
+
+    fn hand_over(mut self) {
+        self.restore = None;
+    }
+}
+
+impl<F: FnMut()> Drop for RaisedLink<F> {
+    fn drop(&mut self) {
+        if let Some(mut restore) = self.restore.take() {
+            restore();
+        }
     }
 }
 
@@ -1410,27 +1468,23 @@ impl WiredNcm {
         let association = associate_usb_device(&config.sysfs_usb_devices, &candidate.identity)?;
         let expected_descriptors = inspect_ncm_descriptors(candidate, &association)?;
         let carplay_interface_number = expected_descriptors.control_interface;
-        let kernel_deadline = Instant::now() + config.kernel_bind_wait_timeout;
-        let kernel = loop {
-            if let Some(kernel) = find_kernel_ncm(
-                &config.sysfs_usb_devices,
-                &association,
-                &expected_descriptors,
-            )? {
-                break Some(kernel);
-            }
-            let now = Instant::now();
-            if now >= kernel_deadline || cancellation.is_cancelled() {
-                break None;
-            }
-            thread::sleep(
-                config
-                    .poll_interval
-                    .min(kernel_deadline.saturating_duration_since(now)),
-            );
-        };
+        let kernel = poll_until(
+            || {
+                find_kernel_ncm(
+                    &config.sysfs_usb_devices,
+                    &association,
+                    &expected_descriptors,
+                )
+            },
+            config.kernel_bind_wait_timeout,
+            config.poll_interval,
+            &cancellation,
+        )?;
         if let Some(kernel) = kernel {
             let was_up = interface_is_up(&config.sysfs_net_class, &kernel.name)?;
+            let raised = RaisedLink::new(was_up, || {
+                let _ = set_link_down(&kernel.name, config.command_timeout);
+            });
             if !was_up {
                 set_link_up(&kernel.name, config.command_timeout)?;
             }
@@ -1441,30 +1495,15 @@ impl WiredNcm {
                         .transpose()
                 }) {
                     Ok(address) => address,
-                    Err(error) => {
-                        if !was_up {
-                            let _ = set_link_down(&kernel.name, config.command_timeout);
-                        }
-                        match error {
-                            Error::NotReady {
-                                component: "wired NCM interface",
-                                state: "selected_network_interface_disappeared",
-                            } => {}
-                            other => return Err(other),
-                        }
-                        None
-                    }
+                    Err(Error::NotReady {
+                        component: "wired NCM interface",
+                        state: "selected_network_interface_disappeared",
+                    }) => None,
+                    Err(error) => return Err(error),
                 };
             if let Some(link_local) = link_local {
-                let mac_address = match read_kernel_mac(&config.sysfs_net_class, &kernel.name) {
-                    Ok(mac_address) => mac_address,
-                    Err(error) => {
-                        if !was_up {
-                            let _ = set_link_down(&kernel.name, config.command_timeout);
-                        }
-                        return Err(error);
-                    }
-                };
+                let mac_address = read_kernel_mac(&config.sysfs_net_class, &kernel.name)?;
+                raised.hand_over();
                 return Ok(Self {
                     kind: NcmCarrierKind::Kernel,
                     carplay_interface_number,
@@ -1480,19 +1519,21 @@ impl WiredNcm {
             }
         }
 
+        cancellation.check("bridging the iPhone network link in userspace")?;
         tracing::info!("the kernel driver has no iPhone network link; bridging it in userspace");
-        let (usb, host_mac) =
-            RusbNcmTransport::open(candidate, &association, config.usb_transfer_timeout)?;
-        if usb.descriptors != expected_descriptors {
-            return Err(Error::IdentityChanged {
-                stage: "revalidating the NCM descriptors before claim",
-            });
-        }
+        let (usb, host_mac) = RusbNcmTransport::open(
+            candidate,
+            &association,
+            &expected_descriptors,
+            config.usb_transfer_timeout,
+            &cancellation,
+        )?;
         if config.sysfs_net_class.join(&config.tap_name).exists() {
             return Err(Error::Ncm(
                 "configured TAP interface name is already in use".to_owned(),
             ));
         }
+        cancellation.check("creating the iPhone network TAP")?;
         let tap = LinuxTap::create(&config.tap_name)?;
         set_tap_mac_and_up(&config.tap_name, host_mac, config.command_timeout)?;
         let worker_cancellation = cancellation.clone();
@@ -1794,7 +1835,7 @@ mod tests {
     struct FakeUsb {
         reads: Mutex<VecDeque<Option<Vec<u8>>>>,
         reads_wait_for_write: bool,
-        statuses: Mutex<VecDeque<Vec<u8>>>,
+        statuses: Arc<Mutex<VecDeque<Vec<u8>>>>,
         writes: Arc<Mutex<Vec<Vec<u8>>>>,
         write_timeouts: Arc<Mutex<Vec<Duration>>>,
         timeout_next_write: AtomicBool,
@@ -1867,6 +1908,10 @@ mod tests {
         }
     }
 
+    fn give_up_at() -> Instant {
+        Instant::now() + Duration::from_secs(10)
+    }
+
     fn test_timeouts() -> BridgeTimeouts {
         BridgeTimeouts {
             usb_read: Duration::from_millis(1),
@@ -1878,6 +1923,8 @@ mod tests {
     #[derive(Debug)]
     struct FakeTap {
         receives: Mutex<VecDeque<NcmFrame>>,
+        statuses: Arc<Mutex<VecDeque<Vec<u8>>>>,
+        give_up_at: Instant,
         transmitted: Arc<Mutex<Vec<NcmFrame>>>,
         cancel_after_transmit: CancellationToken,
         drops: Arc<AtomicUsize>,
@@ -1895,6 +1942,13 @@ mod tests {
         }
 
         fn receive(&self, timeout: Duration) -> io::Result<Option<NcmFrame>> {
+            if Instant::now() >= self.give_up_at {
+                self.cancel_after_transmit.cancel();
+            }
+            if !self.statuses.lock().expect("statuses").is_empty() {
+                thread::sleep(timeout);
+                return Ok(None);
+            }
             let frame = self.receives.lock().expect("receives").pop_front();
             if frame.is_none() {
                 thread::sleep(timeout);
@@ -1928,7 +1982,7 @@ mod tests {
         let usb = FakeUsb {
             reads: Mutex::new(VecDeque::from([None, Some(incoming)])),
             reads_wait_for_write: true,
-            statuses: Mutex::new(VecDeque::new()),
+            statuses: Arc::default(),
             writes: Arc::clone(&writes),
             write_timeouts: Arc::clone(&write_timeouts),
             timeout_next_write: AtomicBool::new(false),
@@ -1936,6 +1990,8 @@ mod tests {
         };
         let tap = FakeTap {
             receives: Mutex::new(VecDeque::from([tap_frame.clone()])),
+            statuses: Arc::default(),
+            give_up_at: give_up_at(),
             transmitted: Arc::clone(&transmitted),
             cancel_after_transmit: cancellation.clone(),
             drops: Arc::clone(&drops),
@@ -1968,7 +2024,7 @@ mod tests {
         let usb = FakeUsb {
             reads: Mutex::new(VecDeque::from([None, Some(incoming)])),
             reads_wait_for_write: true,
-            statuses: Mutex::new(VecDeque::new()),
+            statuses: Arc::default(),
             writes: Arc::new(Mutex::new(Vec::new())),
             write_timeouts: Arc::new(Mutex::new(Vec::new())),
             timeout_next_write: AtomicBool::new(true),
@@ -1976,6 +2032,8 @@ mod tests {
         };
         let tap = FakeTap {
             receives: Mutex::new(VecDeque::from([tap_frame])),
+            statuses: Arc::default(),
+            give_up_at: give_up_at(),
             transmitted: Arc::clone(&transmitted),
             cancel_after_transmit: cancellation.clone(),
             drops: Arc::clone(&drops),
@@ -1997,27 +2055,34 @@ mod tests {
             .encode(std::slice::from_ref(&usb_frame))
             .expect("NTB");
         let writes = Arc::new(Mutex::new(Vec::new()));
+        let transmitted = Arc::new(Mutex::new(Vec::new()));
         let drops = Arc::new(AtomicUsize::new(0));
+        let statuses = Arc::new(Mutex::new(VecDeque::from([
+            vec![0xa1, 0x2a, 0, 0, 3, 0, 8, 0],
+            vec![0xa1, 0x00, 1, 0, 3, 0, 0, 0],
+        ])));
         let usb = FakeUsb {
             reads: Mutex::new(VecDeque::from([Some(incoming)])),
             reads_wait_for_write: true,
-            statuses: Mutex::new(VecDeque::from([
-                vec![0xa1, 0x2a, 0, 0, 3, 0, 8, 0],
-                vec![0xa1, 0x00, 1, 0, 3, 0, 0, 0],
-            ])),
+            statuses: Arc::clone(&statuses),
             writes: Arc::clone(&writes),
             write_timeouts: Arc::new(Mutex::new(Vec::new())),
             timeout_next_write: AtomicBool::new(false),
             drops: Arc::clone(&drops),
         };
         let tap = FakeTap {
-            receives: Mutex::new(vec![NcmFrame::new(vec![0xbb; 60]).expect("frame"); 1000].into()),
-            transmitted: Arc::new(Mutex::new(Vec::new())),
+            receives: Mutex::new(VecDeque::from([
+                NcmFrame::new(vec![0xbb; 60]).expect("frame")
+            ])),
+            statuses,
+            give_up_at: give_up_at(),
+            transmitted: Arc::clone(&transmitted),
             cancel_after_transmit: cancellation.clone(),
             drops,
         };
         run_bridge(usb, tap, &cancellation, test_timeouts()).expect("bridge");
-        assert!(!writes.lock().expect("writes").is_empty());
+        assert_eq!(writes.lock().expect("writes").len(), 1);
+        assert_eq!(*transmitted.lock().expect("transmitted"), vec![usb_frame]);
     }
 
     #[test]
@@ -2052,7 +2117,7 @@ mod tests {
         let usb = FakeUsb {
             reads: Mutex::new(VecDeque::from([Some(vec![1, 2, 3])])),
             reads_wait_for_write: false,
-            statuses: Mutex::new(VecDeque::new()),
+            statuses: Arc::default(),
             writes: Arc::new(Mutex::new(Vec::new())),
             write_timeouts: Arc::new(Mutex::new(Vec::new())),
             timeout_next_write: AtomicBool::new(false),
@@ -2060,6 +2125,8 @@ mod tests {
         };
         let tap = FakeTap {
             receives: Mutex::new(VecDeque::new()),
+            statuses: Arc::default(),
+            give_up_at: give_up_at(),
             transmitted: Arc::clone(&transmitted),
             cancel_after_transmit: cancellation.clone(),
             drops: Arc::clone(&drops),
@@ -2070,5 +2137,60 @@ mod tests {
         ));
         assert!(transmitted.lock().expect("transmitted").is_empty());
         assert_eq!(drops.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn cancelling_a_driver_probe_is_not_mistaken_for_a_missing_driver() {
+        let cancellation = CancellationToken::default();
+        let result = poll_until(
+            || {
+                cancellation.cancel();
+                Ok(None::<()>)
+            },
+            Duration::ZERO,
+            Duration::from_millis(1),
+            &cancellation,
+        );
+        assert!(matches!(result, Err(Error::Cancelled { .. })));
+        assert!(matches!(
+            poll_until(
+                || Ok(None::<()>),
+                Duration::ZERO,
+                Duration::from_millis(1),
+                &CancellationToken::default(),
+            ),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn changed_endpoints_are_rejected_even_with_the_same_interface_pair() {
+        let expected = ncm_descriptors(3, 4);
+        let mut live = ncm_descriptors(3, 4);
+        assert!(verify_descriptors(&live, &expected).is_ok());
+        live.bulk_in = 0x89;
+        assert!(matches!(
+            verify_descriptors(&live, &expected),
+            Err(Error::IdentityChanged { .. })
+        ));
+    }
+
+    #[test]
+    fn only_a_raised_link_is_lowered_and_only_before_hand_over() {
+        for (was_up, hand_over, expected) in [
+            (false, false, 1),
+            (false, true, 0),
+            (true, false, 0),
+            (true, true, 0),
+        ] {
+            let mut lowered = 0;
+            let link = RaisedLink::new(was_up, || lowered += 1);
+            if hand_over {
+                link.hand_over();
+            } else {
+                drop(link);
+            }
+            assert_eq!(lowered, expected);
+        }
     }
 }

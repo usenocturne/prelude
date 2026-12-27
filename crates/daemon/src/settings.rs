@@ -1,11 +1,6 @@
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::Path,
-};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
-use platform_superbird::BRIGHTNESS_PERCENT_RANGE;
+use platform_superbird::{BRIGHTNESS_PERCENT_RANGE, write_private_file};
 use prelude_wireless::access_point::{ChannelWidth, is_supported_channel};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -48,6 +43,7 @@ pub struct RuntimeSettings {
     pub original_dpi: u32,
     pub dpi_customized: bool,
     pub phone_audio: bool,
+    pub carplay_phone_audio: Option<bool>,
     pub carplay_dock: CarPlayDock,
     pub presets: [PresetAction; PRESET_COUNT],
     pub presets_enabled: bool,
@@ -66,6 +62,7 @@ impl Default for RuntimeSettings {
             original_dpi: prelude_android_auto_protocol::DEFAULT_VIDEO_DENSITY_DPI,
             dpi_customized: false,
             phone_audio: false,
+            carplay_phone_audio: None,
             carplay_dock: CarPlayDock::Left,
             presets: PresetAction::DEFAULTS,
             presets_enabled: true,
@@ -89,8 +86,10 @@ impl RuntimeSettings {
             reported_dpi: config.android_auto.ui_density_dpi,
             original_dpi: config.android_auto.ui_density_dpi,
             dpi_customized: false,
-            phone_audio: config.airplay.disable_audio_output
-                && config.android_auto.disable_audio_output,
+            phone_audio: config.android_auto.disable_audio_output,
+            carplay_phone_audio: (config.airplay.disable_audio_output
+                != config.android_auto.disable_audio_output)
+                .then_some(config.airplay.disable_audio_output),
             carplay_dock: config.airplay.dock,
             presets: config.platform.presets.actions(),
             presets_enabled: config.platform.presets.enabled(),
@@ -148,10 +147,20 @@ impl RuntimeSettings {
             .equalizer
             .set(settings.equalizer)
             .map_err(SettingsError::InvalidEqualizer)?;
-        settings.apply_to_config_preserving_equalizer(config)
+        config.platform.presets.set(settings.presets);
+        config
+            .platform
+            .presets
+            .set_enabled(settings.presets_enabled);
+        settings.apply_to_config_preserving_live_edits(config)
     }
 
-    pub fn apply_to_config_preserving_equalizer(
+    pub fn share_phone_audio(&mut self, phone_audio: bool) {
+        self.phone_audio = phone_audio;
+        self.carplay_phone_audio = None;
+    }
+
+    pub fn apply_to_config_preserving_live_edits(
         self,
         config: &mut DaemonConfig,
     ) -> Result<(), SettingsError> {
@@ -160,14 +169,10 @@ impl RuntimeSettings {
         config.platform.ambient_light.brightness_percent = settings.brightness_percent;
         config.platform.ambient_light.automatic_night_mode = settings.auto_night_mode;
         config.android_auto.ui_density_dpi = settings.reported_dpi;
-        config.airplay.disable_audio_output = settings.phone_audio;
+        config.airplay.disable_audio_output =
+            settings.carplay_phone_audio.unwrap_or(settings.phone_audio);
         config.android_auto.disable_audio_output = settings.phone_audio;
         config.airplay.dock = settings.carplay_dock;
-        config.platform.presets.set(settings.presets);
-        config
-            .platform
-            .presets
-            .set_enabled(settings.presets_enabled);
         if let Some(channel) = settings.wifi_channel {
             config.wireless.channel = channel;
         }
@@ -213,29 +218,10 @@ impl RuntimeSettings {
     pub fn persist(self, state_dir: &Path) -> Result<(), SettingsError> {
         let settings = self.validate()?;
         fs::create_dir_all(state_dir).map_err(SettingsError::Write)?;
-        let path = state_dir.join(SETTINGS_FILE);
-        let temporary = state_dir.join(format!(".{SETTINGS_FILE}.tmp.{}", std::process::id()));
-        let result = (|| {
-            let contents = toml::to_string(&settings).map_err(SettingsError::Encode)?;
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&temporary)
-                .map_err(SettingsError::Write)?;
-            file.write_all(contents.as_bytes())
-                .and_then(|()| file.write_all(b"\n"))
-                .map_err(SettingsError::Write)?;
-            file.sync_all().map_err(SettingsError::Write)?;
-            fs::rename(&temporary, &path).map_err(SettingsError::Write)?;
-            fs::File::open(state_dir)
-                .and_then(|directory| directory.sync_all())
-                .map_err(SettingsError::Write)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temporary);
-        }
-        result
+        let mut contents = toml::to_string(&settings).map_err(SettingsError::Encode)?;
+        contents.push('\n');
+        write_private_file(&state_dir.join(SETTINGS_FILE), contents.as_bytes())
+            .map_err(SettingsError::Write)
     }
 }
 
@@ -264,6 +250,7 @@ mod tests {
             original_dpi: 170,
             dpi_customized: true,
             phone_audio: true,
+            carplay_phone_audio: Some(false),
             carplay_dock: CarPlayDock::Bottom,
             presets: [
                 PresetAction::VoiceAssistant,
@@ -371,9 +358,18 @@ mod tests {
             .equalizer
             .set(latest)
             .expect("live edit after event queued");
+        let live_presets = config.platform.presets.clone();
+        live_presets.set([PresetAction::Home; PRESET_COUNT]);
+        live_presets.set_enabled(false);
         snapshot
-            .apply_to_config_preserving_equalizer(&mut config)
+            .apply_to_config_preserving_live_edits(&mut config)
             .expect("runtime rebuild");
+        assert_eq!(live_presets.actions(), [PresetAction::Home; PRESET_COUNT]);
+        assert!(!live_presets.enabled());
+        snapshot.apply_to_config(&mut config).expect("startup");
+        assert_eq!(live_presets.actions(), snapshot.presets);
+        assert!(live_presets.enabled());
+        config.media.equalizer.set(latest).expect("latest curve");
         assert!(config.airplay.disable_audio_output);
         assert_eq!(config.media.equalizer.settings(), latest);
         assert_eq!(existing_session.equalizer.settings(), latest);
@@ -626,5 +622,38 @@ mod tests {
         assert_eq!(config.android_auto.ui_density_dpi, 220);
         assert_eq!(config.airplay.display_width_physical_mm, 92);
         assert_eq!(config.airplay.display_height_physical_mm, 55);
+    }
+
+    #[test]
+    fn different_audio_defaults_survive_until_the_shared_toggle_is_used() {
+        for (carplay, android_auto) in [(true, false), (false, true)] {
+            let mut base = DaemonConfig::default();
+            base.airplay.disable_audio_output = carplay;
+            base.android_auto.disable_audio_output = android_auto;
+            let directory = TempDir::new().expect("state directory");
+            let defaults = RuntimeSettings::from_config(&base);
+            assert_eq!(defaults.phone_audio, android_auto);
+
+            RuntimeSettings {
+                brightness_percent: 40,
+                ..defaults
+            }
+            .persist(directory.path())
+            .expect("unrelated save");
+            let mut loaded = RuntimeSettings::load(directory.path(), defaults).expect("load");
+            let mut config = base.clone();
+            loaded.apply_to_config(&mut config).expect("apply");
+            assert_eq!(config.airplay.disable_audio_output, carplay);
+            assert_eq!(config.android_auto.disable_audio_output, android_auto);
+
+            loaded.share_phone_audio(false);
+            loaded.persist(directory.path()).expect("shared choice");
+            RuntimeSettings::load(directory.path(), defaults)
+                .expect("reload")
+                .apply_to_config(&mut config)
+                .expect("apply shared");
+            assert!(!config.airplay.disable_audio_output);
+            assert!(!config.android_auto.disable_audio_output);
+        }
     }
 }
