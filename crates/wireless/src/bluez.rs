@@ -34,7 +34,7 @@ const CARPLAY_CHANNEL: u16 = 4;
 const ANDROID_AUTO_CHANNEL: u16 = 8;
 const ADAPTER_WAIT: Duration = Duration::from_secs(30);
 const ADAPTER_POLL: Duration = Duration::from_millis(250);
-const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEVICE_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const NAME_TIMEOUT: Duration = Duration::from_secs(2);
 const HCITOOL: &str = "/usr/bin/hcitool";
 const HCI_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
@@ -265,6 +265,7 @@ impl DeviceCommand {
 struct PeerQueue {
     connecting: usize,
     disconnecting: usize,
+    last_was_connect: bool,
     waiting: VecDeque<DeviceCommand>,
 }
 
@@ -274,11 +275,8 @@ struct PeerCommands(HashMap<String, PeerQueue>);
 impl PeerCommands {
     fn submit(&mut self, peer: &str, command: DeviceCommand) -> Vec<DeviceCommand> {
         let queue = self.0.entry(peer.to_owned()).or_default();
-        let repeats_connect = match queue.waiting.back() {
-            Some(last) => last.is_connect(),
-            None => queue.connecting > 0 && queue.disconnecting == 0,
-        };
-        if !(command.is_connect() && repeats_connect) {
+        if !(command.is_connect() && queue.last_was_connect) {
+            queue.last_was_connect = command.is_connect();
             queue.waiting.push_back(command);
         }
         self.start_ready(peer)
@@ -577,23 +575,33 @@ fn spawn_device_command(
     command: DeviceCommand,
     finished: &tokio::sync::mpsc::UnboundedSender<(String, bool)>,
 ) {
-    let connect = command.is_connect();
     let completion = command.changed_peer().map(|peer| Completion {
         finished: finished.clone(),
         peer,
-        connect,
+        connect: command.is_connect(),
     });
     let connection = connection.clone();
     let adapter_path = adapter_path.to_owned();
-    tokio::spawn(async move {
-        let _completion = completion;
-        let run = run_device_command(&connection, &adapter_path, command);
-        if connect {
-            run.await;
-        } else if tokio::time::timeout(DISCONNECT_TIMEOUT, run).await.is_err() {
-            tracing::warn!("BlueZ did not answer a phone command in time");
-        }
-    });
+    tokio::spawn(run_device_job(
+        completion,
+        DEVICE_COMMAND_TIMEOUT,
+        async move {
+            run_device_command(&connection, &adapter_path, command).await;
+        },
+    ));
+}
+
+async fn run_device_job(
+    completion: Option<Completion>,
+    timeout: Duration,
+    command: impl Future<Output = ()>,
+) {
+    if tokio::time::timeout(timeout, command).await.is_err() {
+        tracing::warn!(
+            peer = completion.as_ref().map(|job| job.peer.as_str()),
+            "BlueZ did not answer a phone command in time"
+        );
+    }
 }
 
 async fn run_device_command(connection: &Connection, adapter_path: &str, command: DeviceCommand) {
@@ -1299,6 +1307,51 @@ mod tests {
         assert_eq!(peers.finish("A", false).len(), 1);
         assert!(peers.finish("A", true).is_empty());
         assert!(peers.finish("B", true).is_empty());
+        assert!(peers.0.is_empty());
+    }
+
+    #[test]
+    fn a_stalled_connect_releases_its_peer_for_a_retry() {
+        in_paused_time(async {
+            let mut peers = PeerCommands::default();
+            let connect = || DeviceCommand::Connect("A".to_owned(), PhoneKind::AndroidAuto);
+            let (finished, mut completions) = tokio::sync::mpsc::unbounded_channel();
+            assert_eq!(peers.submit("A", connect()).len(), 1);
+            assert!(peers.submit("A", connect()).is_empty());
+            let job = run_device_job(
+                Some(Completion {
+                    finished,
+                    peer: "A".to_owned(),
+                    connect: true,
+                }),
+                Duration::from_millis(10),
+                std::future::pending(),
+            );
+            tokio::time::timeout(Duration::from_secs(2), job)
+                .await
+                .expect("the stalled job should time out");
+            let (peer, connect_job) = completions.try_recv().expect("completion");
+            assert_eq!(peer, "A");
+            assert!(connect_job);
+            assert!(peers.finish(&peer, connect_job).is_empty());
+            assert!(peers.0.is_empty());
+            assert_eq!(peers.submit("A", connect()).len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_reconnect_after_disconnect_survives_an_older_stalled_connect() {
+        let mut peers = PeerCommands::default();
+        let connect = || DeviceCommand::Connect("A".to_owned(), PhoneKind::AndroidAuto);
+        assert_eq!(peers.submit("A", connect()).len(), 1);
+        let disconnect = peers.submit("A", DeviceCommand::Disconnect("A".to_owned()));
+        assert!(matches!(&disconnect[..], [DeviceCommand::Disconnect(_)]));
+        assert!(peers.finish("A", false).is_empty());
+        assert!(peers.submit("A", connect()).is_empty());
+        assert!(peers.submit("A", connect()).is_empty());
+        let retry = peers.finish("A", true);
+        assert!(matches!(&retry[..], [DeviceCommand::Connect(..)]));
+        assert!(peers.finish("A", true).is_empty());
         assert!(peers.0.is_empty());
     }
 

@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     sync::{
         Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, AtomicU16, Ordering},
@@ -686,13 +686,16 @@ impl<B: BulkTransport> MuxConnection<B> {
 
 impl<B: BulkTransport> Read for MuxConnection<B> {
     fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-        self.read_carrier(output).map_err(carrier_io_error)
+        // OpenSSL treats WouldBlock as a retryable read and TimedOut as fatal.
+        self.read_carrier(output)
+            .map_err(|error| carrier_io_error(error, ErrorKind::WouldBlock))
     }
 }
 
 impl<B: BulkTransport> Write for MuxConnection<B> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.write_carrier(bytes).map_err(carrier_io_error)
+        self.write_carrier(bytes)
+            .map_err(|error| carrier_io_error(error, ErrorKind::TimedOut))
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -842,12 +845,12 @@ fn send_mux_packet<B: BulkTransport>(
     Ok(())
 }
 
-fn carrier_io_error(error: Error) -> std::io::Error {
+fn carrier_io_error(error: Error, timeout_kind: ErrorKind) -> std::io::Error {
     let kind = match &error {
-        Error::Timeout { .. } => std::io::ErrorKind::TimedOut,
-        Error::Disconnected => std::io::ErrorKind::UnexpectedEof,
-        Error::InvalidMux(_) => std::io::ErrorKind::InvalidData,
-        _ => std::io::ErrorKind::Other,
+        Error::Timeout { .. } => timeout_kind,
+        Error::Disconnected => ErrorKind::UnexpectedEof,
+        Error::InvalidMux(_) => ErrorKind::InvalidData,
+        _ => ErrorKind::Other,
     };
     std::io::Error::new(kind, error.to_string())
 }
@@ -1221,7 +1224,7 @@ mod tests {
         let error = connection
             .read(&mut [0; 1])
             .expect_err("read must be bounded");
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
         connection.reset_read_timeout();
         connection.reset_write_timeout();
         assert_eq!(connection.read_timeout(), Duration::from_secs(1));
@@ -1410,6 +1413,25 @@ mod tests {
     }
 
     #[test]
+    fn idle_mux_reads_leave_openssl_waiting_for_input() {
+        use openssl::ssl::{ErrorCode, Ssl, SslContext, SslMethod, SslStream};
+
+        let (_wire, mut connection) = live_connection();
+        connection
+            .set_read_timeout(Duration::from_millis(5))
+            .expect("read timeout");
+        let context = SslContext::builder(SslMethod::tls_client())
+            .expect("TLS context")
+            .build();
+        let ssl = Ssl::new(&context).expect("TLS client");
+        let mut tls = SslStream::new(ssl, connection).expect("TLS stream");
+        for _ in 0..2 {
+            let error = tls.connect().expect_err("no handshake response");
+            assert_eq!(error.code(), ErrorCode::WANT_READ);
+        }
+    }
+
+    #[test]
     fn write_reports_one_payload_and_a_failed_frame_retires_the_host() {
         let (wire, mut connection) = live_connection();
         let bytes = vec![7; MAX_TCP_PAYLOAD + 1];
@@ -1476,7 +1498,7 @@ mod tests {
         let error = connection.read(&mut [0; 1]).expect_err("no payload");
         stop.store(true, Ordering::Release);
         flood.join().expect("flood");
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 

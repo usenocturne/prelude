@@ -1,9 +1,14 @@
-use std::time::{Duration, Instant};
+use std::{
+    fs,
+    net::TcpStream,
+    path::Path,
+    time::{Duration, Instant},
+};
 
-use prelude_android_auto::{AoapCandidate, CancellationToken, RusbBackend};
-use prelude_usb_carkit::{DeviceDiscovery, IphoneCandidate, LibUsbDiscovery};
-
-use std::net::TcpStream;
+use prelude_android_auto::{AoapCandidate, CancellationToken, RusbBackend, UsbTopology};
+use prelude_usb_carkit::{
+    DeviceDiscovery, DeviceIdentity, IphoneCandidate, LibUsbDiscovery, UsbAddress,
+};
 
 use prelude_wireless::bluez::RfcommConnection;
 
@@ -72,27 +77,117 @@ pub struct CombinedDeviceDiscovery {
     preference: TransportPreference,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct WiredPhone {
+    identity: DeviceIdentity,
+    android_port: Option<UsbTopology>,
+}
+
+impl WiredPhone {
+    fn same_phone(&self, other: &Self) -> Option<bool> {
+        if self.android_port != other.android_port {
+            return Some(false);
+        }
+        let serial = self.identity.serial_number.as_ref()?;
+        Some(serial == other.identity.serial_number.as_ref()?)
+    }
+
+    fn same_attachment(&self, other: &Self) -> bool {
+        self.identity.address == other.identity.address
+            && self.identity.vendor_id == other.identity.vendor_id
+            && self.identity.product_id == other.identity.product_id
+    }
+}
+
+// Linux caches the USB serial. Reading it here avoids opening an accessory
+// that's already in use by the projection worker.
+fn android_serial(root: &Path, port: &UsbTopology, address: u8) -> Option<String> {
+    let ports = port
+        .port_path
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(".");
+    let device = root.join(format!("{}-{ports}", port.bus));
+    let serial = fs::read_to_string(device.join("serial")).ok()?;
+    let serial = serial.trim();
+    let devnum = fs::read_to_string(device.join("devnum")).ok()?;
+    (!serial.is_empty() && devnum.trim().parse::<u8>().ok()? == address).then(|| serial.to_owned())
+}
+
 #[derive(Debug, Default)]
 struct TransportPreference {
-    wireless_chosen: bool,
+    wired: Option<WiredPhone>,
     returning_until: Option<Instant>,
+    saw_gap: bool,
 }
 
 impl TransportPreference {
     fn choose_wireless(&mut self, released_usb: bool, now: Instant) {
-        self.wireless_chosen = true;
-        self.returning_until = released_usb.then(|| now + REENUMERATION_GRACE);
+        if released_usb {
+            self.returning_until = Some(now + REENUMERATION_GRACE);
+            self.saw_gap = self.wired.is_none();
+        }
     }
 
-    fn observe(&mut self, wired_present: bool, now: Instant) -> (bool, bool) {
-        if !wired_present && self.returning_until.is_none_or(|until| now >= until) {
-            self.wireless_chosen = false;
+    fn observe_scan(&mut self, devices: &[ProjectionDevice], now: Instant) -> (bool, bool) {
+        let wired = match devices {
+            [] => None,
+            [ProjectionDevice::CarPlay(phone)] => Some(WiredPhone {
+                identity: phone.identity.clone(),
+                android_port: None,
+            }),
+            [ProjectionDevice::AndroidAuto(phone)] => {
+                let device = &phone.device;
+                Some(WiredPhone {
+                    identity: DeviceIdentity {
+                        address: UsbAddress {
+                            bus: device.topology.bus,
+                            address: device.address,
+                        },
+                        vendor_id: device.vendor_id,
+                        product_id: device.product_id,
+                        serial_number: android_serial(
+                            Path::new("/sys/bus/usb/devices"),
+                            &device.topology,
+                            device.address,
+                        ),
+                    },
+                    android_port: Some(device.topology.clone()),
+                })
+            }
+            _ => {
+                // A preference for one phone must never hide another USB candidate.
+                *self = Self::default();
+                return (true, false);
+            }
+        };
+        self.observe(wired, now)
+    }
+
+    fn observe(&mut self, wired: Option<WiredPhone>, now: Instant) -> (bool, bool) {
+        if let Some(until) = self.returning_until {
+            self.saw_gap |= wired.is_none();
+            let pair = self.wired.as_ref().zip(wired.as_ref());
+            let same_phone = pair.and_then(|(a, b)| a.same_phone(b));
+            if same_phone != Some(false) {
+                if now < until {
+                    // A reset can change the USB address. Only adopt the new
+                    // attachment when the serial confirms it is the released phone.
+                    if same_phone == Some(true) {
+                        self.wired = wired;
+                        self.saw_gap = false;
+                    }
+                    return (false, true);
+                }
+                if !self.saw_gap && pair.is_some_and(|(a, b)| a.same_attachment(b)) {
+                    return (false, true);
+                }
+            }
+            self.returning_until = None;
         }
-        if self.wireless_chosen {
-            (false, true)
-        } else {
-            (true, !wired_present)
-        }
+        self.wired = wired;
+        (true, self.wired.is_none())
     }
 }
 
@@ -151,8 +246,7 @@ impl ProjectionDeviceDiscovery for CombinedDeviceDiscovery {
                 .map(ProjectionDevice::AndroidAuto),
             );
         }
-        let (show_wired, show_wireless) =
-            self.preference.observe(!devices.is_empty(), Instant::now());
+        let (show_wired, show_wireless) = self.preference.observe_scan(&devices, Instant::now());
         if !show_wired {
             devices.clear();
         }
@@ -190,43 +284,173 @@ impl ProjectionDeviceDiscovery for CombinedDeviceDiscovery {
 mod tests {
     use super::*;
 
+    fn iphone(serial: &str, address: u8) -> Option<WiredPhone> {
+        Some(WiredPhone {
+            android_port: None,
+            identity: DeviceIdentity {
+                address: UsbAddress { bus: 1, address },
+                vendor_id: prelude_usb_carkit::APPLE_VENDOR_ID,
+                product_id: 0x12a8,
+                serial_number: Some(serial.to_owned()),
+            },
+        })
+    }
+
+    #[test]
+    fn a_replacement_phone_wins_even_during_reenumeration() {
+        for gap in [false, true] {
+            let mut preference = TransportPreference::default();
+            let now = Instant::now();
+            preference.observe(iphone("A", 2), now);
+            preference.choose_wireless(true, now);
+            if gap {
+                assert_eq!(preference.observe(None, now), (false, true));
+            }
+            assert_eq!(preference.observe(iphone("B", 3), now), (true, false));
+        }
+    }
+
+    #[test]
+    fn replugging_the_same_iphone_between_scans_reclaims_usb_after_grace() {
+        let mut preference = TransportPreference::default();
+        let now = Instant::now();
+        preference.observe(iphone("A", 2), now);
+        preference.choose_wireless(true, now);
+        assert_eq!(preference.observe(iphone("A", 3), now), (false, true));
+        let later = now + REENUMERATION_GRACE;
+        assert_eq!(preference.observe(iphone("A", 3), later), (false, true));
+        assert_eq!(preference.observe(iphone("A", 4), later), (true, false));
+    }
+
+    fn android(serial: Option<&str>, address: u8) -> Option<WiredPhone> {
+        Some(WiredPhone {
+            identity: DeviceIdentity {
+                address: UsbAddress { bus: 1, address },
+                vendor_id: prelude_android_auto::GOOGLE_VENDOR_ID,
+                product_id: if address == 2 { 0x2d00 } else { 0x4ee1 },
+                serial_number: serial.map(str::to_owned),
+            },
+            android_port: Some(UsbTopology {
+                bus: 1,
+                port_path: vec![1],
+            }),
+        })
+    }
+
+    #[test]
+    fn android_reset_keeps_wireless_but_a_different_phone_reclaims_usb() {
+        let now = Instant::now();
+        for gap in [false, true] {
+            let mut preference = TransportPreference::default();
+            preference.observe(android(Some("A"), 2), now);
+            preference.choose_wireless(true, now);
+            if gap {
+                preference.observe(None, now);
+            }
+            assert_eq!(
+                preference.observe(android(Some("A"), 3), now),
+                (false, true)
+            );
+            assert_eq!(
+                preference.observe(android(Some("A"), 3), now + REENUMERATION_GRACE),
+                (false, true)
+            );
+            assert_eq!(
+                preference.observe(android(Some("B"), 4), now + REENUMERATION_GRACE),
+                (true, false)
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_serial_read_does_not_interrupt_wireless() {
+        let mut preference = TransportPreference::default();
+        let now = Instant::now();
+        preference.observe(android(Some("A"), 2), now);
+        preference.choose_wireless(true, now);
+        let later = now + REENUMERATION_GRACE;
+        assert_eq!(preference.observe(android(None, 2), later), (false, true));
+        assert_eq!(
+            preference.observe(android(Some("B"), 2), later),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn android_serial_must_belong_to_the_scanned_usb_address() {
+        let root = tempfile::tempdir().expect("sysfs root");
+        let path = root.path().join("1-2.3");
+        fs::create_dir(&path).expect("device directory");
+        fs::write(path.join("serial"), "device-A\n").expect("serial");
+        fs::write(path.join("devnum"), "7\n").expect("device address");
+        let port = UsbTopology {
+            bus: 1,
+            port_path: vec![2, 3],
+        };
+        assert_eq!(
+            android_serial(root.path(), &port, 7).as_deref(),
+            Some("device-A")
+        );
+        assert_eq!(android_serial(root.path(), &port, 8), None);
+    }
+
+    #[test]
+    fn a_phone_without_a_serial_cannot_stay_hidden_after_a_gap() {
+        let mut preference = TransportPreference::default();
+        let now = Instant::now();
+        preference.observe(android(None, 2), now);
+        preference.choose_wireless(true, now);
+        assert_eq!(preference.observe(None, now), (false, true));
+        assert_eq!(preference.observe(android(None, 2), now), (false, true));
+        assert_eq!(
+            preference.observe(android(None, 2), now + REENUMERATION_GRACE),
+            (true, false)
+        );
+    }
+
     #[test]
     fn a_wired_phone_hides_wireless_phones() {
         let mut preference = TransportPreference::default();
         let now = Instant::now();
-        assert_eq!(preference.observe(false, now), (true, true));
-        assert_eq!(preference.observe(true, now), (true, false));
+        assert_eq!(preference.observe(None, now), (true, true));
+        assert_eq!(preference.observe(iphone("A", 2), now), (true, false));
     }
 
     #[test]
     fn choosing_a_wireless_phone_hides_wired_phones_until_they_are_unplugged() {
         let mut preference = TransportPreference::default();
         let now = Instant::now();
-        assert_eq!(preference.observe(true, now), (true, false));
+        assert_eq!(preference.observe(iphone("A", 2), now), (true, false));
         preference.choose_wireless(true, now);
-        assert_eq!(preference.observe(true, now), (false, true));
+        assert_eq!(preference.observe(iphone("A", 2), now), (false, true));
         let unplugged = now + REENUMERATION_GRACE;
-        assert_eq!(preference.observe(false, unplugged), (true, true));
-        assert_eq!(preference.observe(true, unplugged), (true, false));
+        assert_eq!(preference.observe(None, unplugged), (true, true));
+        assert_eq!(preference.observe(iphone("A", 2), unplugged), (true, false));
     }
 
     #[test]
     fn a_released_usb_phone_may_return_within_the_grace_period_only() {
         let now = Instant::now();
         let mut returning = TransportPreference::default();
+        returning.observe(iphone("A", 1), now);
         returning.choose_wireless(true, now);
-        assert_eq!(returning.observe(false, now), (false, true));
-        assert_eq!(returning.observe(true, now), (false, true));
+        assert_eq!(returning.observe(None, now), (false, true));
+        assert_eq!(returning.observe(iphone("A", 2), now), (false, true));
+
+        assert_eq!(
+            returning.observe(iphone("A", 2), now + REENUMERATION_GRACE),
+            (false, true)
+        );
 
         let mut expired = TransportPreference::default();
         expired.choose_wireless(true, now);
         let later = now + REENUMERATION_GRACE;
-        assert_eq!(expired.observe(false, later), (true, true));
-        assert_eq!(expired.observe(true, later), (true, false));
+        assert_eq!(expired.observe(None, later), (true, true));
+        assert_eq!(expired.observe(iphone("A", 2), later), (true, false));
 
         let mut new_plug = TransportPreference::default();
         new_plug.choose_wireless(false, now);
-        assert_eq!(new_plug.observe(false, now), (true, true));
-        assert_eq!(new_plug.observe(true, now), (true, false));
+        assert_eq!(new_plug.observe(None, now), (true, true));
+        assert_eq!(new_plug.observe(iphone("A", 2), now), (true, false));
     }
 }

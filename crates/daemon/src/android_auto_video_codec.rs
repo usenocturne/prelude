@@ -4,11 +4,13 @@
 )]
 
 use std::{
+    collections::VecDeque,
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
 };
 
-use prelude_android_auto_protocol::{PhoneIdentity, VideoCodec};
+use prelude_android_auto_protocol::{PhoneIdentity, SessionState, VideoCodec};
 use prelude_media::WireVideoCodec;
 
 const H264_PHONES_FILE: &str = "android-auto-h264-phones";
@@ -19,6 +21,7 @@ pub(crate) enum CodecChoiceReason {
     DecoderAvailable,
     DecoderMissing,
     FailedBefore,
+    SetupInterrupted,
 }
 
 impl CodecChoiceReason {
@@ -27,6 +30,7 @@ impl CodecChoiceReason {
             Self::DecoderAvailable => "hardware HEVC decoder is available",
             Self::DecoderMissing => "hardware HEVC decoder is not available",
             Self::FailedBefore => "an earlier HEVC session with this phone failed",
+            Self::SetupInterrupted => "this phone disconnected during HEVC setup",
         }
     }
 }
@@ -50,12 +54,14 @@ pub(crate) fn phone_key(phone: &PhoneIdentity) -> String {
 #[derive(Debug, Clone)]
 pub(crate) struct VideoCodecPolicy {
     phones: PathBuf,
+    interrupted: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl VideoCodecPolicy {
     pub(crate) fn new(state_dir: &Path) -> Self {
         Self {
             phones: state_dir.join(H264_PHONES_FILE),
+            interrupted: Arc::default(),
         }
     }
 
@@ -79,8 +85,40 @@ impl VideoCodecPolicy {
             (VideoCodec::H264, CodecChoiceReason::DecoderMissing)
         } else if self.remembered().iter().any(|(key, _)| key == phone_key) {
             (VideoCodec::H264, CodecChoiceReason::FailedBefore)
+        } else if self
+            .interrupted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|key| key == phone_key)
+        {
+            (VideoCodec::H264, CodecChoiceReason::SetupInterrupted)
         } else {
             (VideoCodec::H265, CodecChoiceReason::DecoderAvailable)
+        }
+    }
+
+    // Some phones stop responding to the offer or accept it but never send video.
+    // A transport failure alone only justifies a temporary retry with H.264.
+    pub(crate) fn record_interruption(
+        &self,
+        phone_key: &str,
+        stage: SessionState,
+        lost_before_first_frame: bool,
+    ) {
+        if stage != SessionState::ChannelSetup
+            && !(stage == SessionState::Running && lost_before_first_frame)
+        {
+            return;
+        }
+        let mut interrupted = self
+            .interrupted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        interrupted.retain(|key| key != phone_key);
+        interrupted.push_back(phone_key.to_owned());
+        if interrupted.len() > MAX_REMEMBERED_PHONES {
+            interrupted.pop_front();
         }
     }
 
@@ -187,12 +225,44 @@ mod tests {
             (VideoCodec::H264, CodecChoiceReason::FailedBefore)
         );
 
-        policy.record_hevc_failure("instance:b", "hung up");
+        policy.record_hevc_failure("instance:b", "codec rejected");
         policy.record_hevc_failure("instance:a", "again");
         assert_eq!(
             fs::read_to_string(directory.path().join(H264_PHONES_FILE)).expect("phones"),
-            "instance:b\thung up\ninstance:a\tagain\n"
+            "instance:b\tcodec rejected\ninstance:a\tagain\n"
         );
+    }
+
+    #[test]
+    fn interrupted_negotiation_falls_back_across_workers_without_blacklisting_the_phone() {
+        let directory = tempfile::TempDir::new().expect("state directory");
+        let policy = VideoCodecPolicy::new(directory.path());
+        let worker = policy.clone();
+        worker.record_interruption("a", SessionState::ChannelSetup, false);
+        worker.record_interruption("b", SessionState::Running, false);
+        worker.record_interruption("c", SessionState::ServiceDiscovery, true);
+        assert_eq!(
+            policy.choose("a", true),
+            (VideoCodec::H264, CodecChoiceReason::SetupInterrupted)
+        );
+        assert_eq!(policy.choose("b", true).0, VideoCodec::H265);
+        assert_eq!(policy.choose("c", true).0, VideoCodec::H265);
+        assert_eq!(
+            VideoCodecPolicy::new(directory.path()).choose("a", true).0,
+            VideoCodec::H265
+        );
+    }
+
+    #[test]
+    fn a_disconnect_after_setup_but_before_video_triggers_a_temporary_retry() {
+        let directory = tempfile::TempDir::new().expect("state directory");
+        let policy = VideoCodecPolicy::new(directory.path());
+        policy.record_interruption("early", SessionState::Running, true);
+        assert_eq!(
+            policy.choose("early", true),
+            (VideoCodec::H264, CodecChoiceReason::SetupInterrupted)
+        );
+        assert!(!directory.path().join(H264_PHONES_FILE).exists());
     }
 
     #[test]

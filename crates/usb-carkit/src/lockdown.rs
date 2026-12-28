@@ -583,7 +583,10 @@ fn read_exact<S: Read>(
     timeout: Duration,
 ) -> Result<()> {
     stream.read_exact(output).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::TimedOut {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
             Error::Timeout { operation, timeout }
         } else {
             Error::io(operation, error)
@@ -615,23 +618,25 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct TimeoutReader;
+    struct TimeoutReader(ErrorKind);
 
     impl Read for TimeoutReader {
         fn read(&mut self, _output: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::from(ErrorKind::TimedOut))
+            Err(std::io::Error::from(self.0))
         }
     }
 
     #[test]
     fn plist_read_timeout_is_preserved() {
-        assert!(matches!(
-            read_plist(&mut TimeoutReader, Duration::from_millis(20)),
-            Err(Error::Timeout {
-                operation: "reading Lockdown plist length",
-                ..
-            })
-        ));
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            assert!(matches!(
+                read_plist(&mut TimeoutReader(kind), Duration::from_millis(20)),
+                Err(Error::Timeout {
+                    operation: "reading Lockdown plist length",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]

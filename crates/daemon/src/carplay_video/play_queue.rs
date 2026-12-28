@@ -6,6 +6,7 @@ use super::playlist::Remote;
 
 const UNKNOWN_DURATION_SECONDS: f64 = 4.0 * 3600.0;
 const MAXIMUM_MEDIA_SECONDS: f64 = 1e9;
+const NS_URL_ERROR_UNSUPPORTED_URL: i64 = -1002;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct PlayerStatus {
@@ -25,6 +26,7 @@ pub(crate) enum QueueAction {
         start_seconds: f64,
         muted: bool,
     },
+    RejectItem,
     SetRate(f64),
     Seek(f64),
     SetMuted(bool),
@@ -40,47 +42,56 @@ pub(crate) struct Handled {
 
 #[derive(Debug, Default)]
 pub(crate) struct PlayQueue {
-    item: Option<String>,
+    item: Option<QueueItem>,
+}
+
+#[derive(Debug)]
+struct QueueItem {
+    uuid: Option<String>,
     start_seconds: f64,
     rate: f64,
-    since: Option<Instant>,
+    since: Instant,
+}
+
+impl QueueItem {
+    fn position(&self) -> f64 {
+        (self.start_seconds + self.since.elapsed().as_secs_f64() * self.rate)
+            .min(UNKNOWN_DURATION_SECONDS)
+    }
 }
 
 impl PlayQueue {
     pub(crate) fn rate(&self) -> f64 {
-        self.rate
+        self.item.as_ref().map_or(0.0, |item| item.rate)
     }
 
     pub(crate) fn position(&self) -> f64 {
-        let elapsed = self
-            .since
-            .map_or(0.0, |since| since.elapsed().as_secs_f64());
-        (self.start_seconds + elapsed * self.rate).min(UNKNOWN_DURATION_SECONDS)
+        self.item.as_ref().map_or(0.0, QueueItem::position)
     }
 
     pub(crate) fn handle(&mut self, message: &Dictionary, status: &PlayerStatus) -> Handled {
         let mut handled = Handled::default();
         match string(message, "type") {
             Some("insertPlayQueueItem") => {
-                handled.action = message
-                    .get("item")
-                    .and_then(Value::as_dictionary)
-                    .and_then(|item| self.replace_item(item));
+                handled.action = Some(self.replace_item(message));
             }
             Some("setRate") => {
-                let playing = seconds(message.get("rate")).is_some_and(|rate| rate > 0.0);
-                let rate = if playing { 1.0 } else { 0.0 };
-                self.start_seconds = self.position();
-                handled.started = rate > 0.0 && self.rate == 0.0;
-                self.rate = rate;
-                self.since = Some(Instant::now());
-                handled.action = Some(QueueAction::SetRate(rate));
+                if let Some(item) = &mut self.item {
+                    let playing = seconds(message.get("rate")).is_some_and(|rate| rate > 0.0);
+                    item.start_seconds = item.position();
+                    handled.started = playing && item.rate == 0.0;
+                    item.rate = if playing { 1.0 } else { 0.0 };
+                    item.since = Instant::now();
+                    handled.action = Some(QueueAction::SetRate(item.rate));
+                }
             }
             Some("seek") => {
-                if let Some(to) = seconds(message.get("time")) {
-                    self.start_seconds = to.max(0.0);
-                    self.since = self.since.map(|_| Instant::now());
-                    handled.action = Some(QueueAction::Seek(self.start_seconds));
+                if let Some(item) = &mut self.item
+                    && let Some(to) = seconds(message.get("time"))
+                {
+                    item.start_seconds = to.max(0.0);
+                    item.since = Instant::now();
+                    handled.action = Some(QueueAction::Seek(item.start_seconds));
                 }
             }
             Some("stop") => {
@@ -96,33 +107,44 @@ impl PlayQueue {
             _ => {}
         }
         if string(message, "kind") == Some("request") {
-            handled.reply = Some(self.reply(message, status));
+            handled.reply = Some(self.reply(message, status, handled.action.as_ref()));
         }
         handled
     }
 
-    fn replace_item(&mut self, item: &Dictionary) -> Option<QueueAction> {
-        let url = string(item, "Content-Location").filter(|url| Remote::parse(url).is_some());
-        let Some(url) = url else {
+    fn replace_item(&mut self, message: &Dictionary) -> QueueAction {
+        let item = message.get("item").and_then(Value::as_dictionary);
+        let url = item
+            .and_then(|item| string(item, "Content-Location"))
+            .filter(|url| Remote::parse(url).is_some());
+        let (Some(item), Some(url)) = (item, url) else {
             tracing::warn!("the iPhone queued a video without a usable location");
-            return None;
+            self.item = None;
+            return QueueAction::RejectItem;
         };
-        *self = Self {
-            item: string(item, "uuid").map(str::to_owned),
-            start_seconds: seconds(item.get("Start-Position")).unwrap_or(0.0).max(0.0),
-            ..Self::default()
-        };
-        Some(QueueAction::Load {
+        let start_seconds = seconds(item.get("Start-Position")).unwrap_or(0.0).max(0.0);
+        self.item = Some(QueueItem {
+            uuid: string(item, "uuid").map(str::to_owned),
+            start_seconds,
+            rate: 0.0,
+            since: Instant::now(),
+        });
+        QueueAction::Load {
             url: url.to_owned(),
-            start_seconds: self.start_seconds,
+            start_seconds,
             muted: item
                 .get("muted")
                 .and_then(Value::as_boolean)
                 .unwrap_or(false),
-        })
+        }
     }
 
-    fn reply(&self, message: &Dictionary, status: &PlayerStatus) -> Value {
+    fn reply(
+        &self,
+        message: &Dictionary,
+        status: &PlayerStatus,
+        action: Option<&QueueAction>,
+    ) -> Value {
         let mut reply = Dictionary::new();
         reply.insert("kind".to_owned(), Value::String("response".to_owned()));
         for key in ["type", "controlMessage", "property", "messageID"] {
@@ -130,7 +152,15 @@ impl PlayQueue {
                 reply.insert(key.to_owned(), value.clone());
             }
         }
-        if string(message, "type") == Some("playbackInfo") {
+        if matches!(action, Some(QueueAction::RejectItem)) {
+            let mut error = Dictionary::new();
+            error.insert(
+                "domain".to_owned(),
+                Value::String("NSURLErrorDomain".to_owned()),
+            );
+            error.insert("code".to_owned(), Value::from(NS_URL_ERROR_UNSUPPORTED_URL));
+            reply.insert("error".to_owned(), Value::Dictionary(error));
+        } else if string(message, "type") == Some("playbackInfo") {
             reply.insert("value".to_owned(), self.playback_info(status));
         }
         Value::Dictionary(reply)
@@ -163,7 +193,7 @@ impl PlayQueue {
         info.insert("position".to_owned(), Value::Real(position));
         info.insert(
             "rate".to_owned(),
-            Value::Real(if running { self.rate } else { 0.0 }),
+            Value::Real(if running { self.rate() } else { 0.0 }),
         );
         info.insert("readyToPlay".to_owned(), Value::Boolean(ready));
         info.insert("playbackBufferEmpty".to_owned(), Value::Boolean(empty));
@@ -174,8 +204,8 @@ impl PlayQueue {
         );
         info.insert("loadedTimeRanges".to_owned(), range());
         info.insert("seekableTimeRanges".to_owned(), range());
-        if let Some(item) = &self.item {
-            info.insert("uuid".to_owned(), Value::String(item.clone()));
+        if let Some(uuid) = self.item.as_ref().and_then(|item| item.uuid.as_ref()) {
+            info.insert("uuid".to_owned(), Value::String(uuid.clone()));
         }
         Value::Dictionary(info)
     }
@@ -252,6 +282,18 @@ mod tests {
         ]))
     }
 
+    fn loaded_queue() -> PlayQueue {
+        let mut queue = PlayQueue::default();
+        queue.handle(
+            &message(&[
+                ("type", Value::String("insertPlayQueueItem".to_owned())),
+                ("item", item("http://x/y.m3u8", Value::Real(5.0))),
+            ]),
+            &PlayerStatus::default(),
+        );
+        queue
+    }
+
     #[test]
     fn insert_loads_the_item_and_answers_the_request() {
         let mut queue = PlayQueue::default();
@@ -283,11 +325,12 @@ mod tests {
         );
         assert_eq!(reply.get("messageID"), Some(&Value::from(7_u64)));
         assert!(!reply.contains_key("value"));
+        assert!(!reply.contains_key("error"));
     }
 
     #[test]
     fn rate_change_reports_the_start_of_playback_once() {
-        let mut queue = PlayQueue::default();
+        let mut queue = loaded_queue();
         let play = message(&[
             ("type", Value::String("setRate".to_owned())),
             ("rate", Value::Real(1.0)),
@@ -296,19 +339,12 @@ mod tests {
         assert!(first.started);
         assert_eq!(first.action, Some(QueueAction::SetRate(1.0)));
         assert!(!queue.handle(&play, &PlayerStatus::default()).started);
-        assert_eq!(queue.rate, 1.0);
+        assert_eq!(queue.rate(), 1.0);
     }
 
     #[test]
     fn playback_info_reflects_the_player() {
-        let mut queue = PlayQueue::default();
-        queue.handle(
-            &message(&[
-                ("type", Value::String("insertPlayQueueItem".to_owned())),
-                ("item", item("http://x/y.m3u8", Value::from(0_u64))),
-            ]),
-            &PlayerStatus::default(),
-        );
+        let mut queue = loaded_queue();
         queue.handle(
             &message(&[
                 ("type", Value::String("setRate".to_owned())),
@@ -360,7 +396,7 @@ mod tests {
 
     #[test]
     fn stop_resets_the_queue() {
-        let mut queue = PlayQueue::default();
+        let mut queue = loaded_queue();
         queue.handle(
             &message(&[
                 ("type", Value::String("setRate".to_owned())),
@@ -373,12 +409,12 @@ mod tests {
             &PlayerStatus::default(),
         );
         assert_eq!(handled.action, Some(QueueAction::Stop));
-        assert_eq!(queue.rate, 0.0);
+        assert_eq!(queue.rate(), 0.0);
     }
 
     #[test]
     fn unsupported_rates_are_reported_as_the_rate_that_plays() {
-        let mut queue = PlayQueue::default();
+        let mut queue = loaded_queue();
         let mut set = |rate: f64| {
             queue
                 .handle(
@@ -396,28 +432,37 @@ mod tests {
     }
 
     #[test]
-    fn unusable_items_and_times_leave_the_current_item_alone() {
-        let mut queue = PlayQueue::default();
-        let insert = |item: Value| {
-            message(&[
-                ("type", Value::String("insertPlayQueueItem".to_owned())),
-                ("kind", Value::String("request".to_owned())),
-                ("item", item),
-            ])
-        };
-        queue.handle(
-            &insert(item("http://x/y.m3u8", Value::Real(5.0))),
-            &PlayerStatus::default(),
-        );
+    fn unusable_replacements_clear_the_queue_and_report_an_error() {
         let without_location =
             Value::Dictionary(message(&[("uuid", Value::String("item-2".to_owned()))]));
         for unusable in [without_location, item("file:///x", Value::Real(1.0))] {
-            let handled = queue.handle(&insert(unusable), &PlayerStatus::default());
-            assert_eq!(handled.action, None);
-            assert!(handled.reply.is_some());
-            assert_eq!(queue.item.as_deref(), Some("item-1"));
-            assert_eq!(queue.position(), 5.0);
+            let mut queue = loaded_queue();
+            let handled = queue.handle(
+                &message(&[
+                    ("type", Value::String("insertPlayQueueItem".to_owned())),
+                    ("kind", Value::String("request".to_owned())),
+                    ("messageID", Value::from(9_u64)),
+                    ("item", unusable),
+                ]),
+                &PlayerStatus::default(),
+            );
+            assert_eq!(handled.action, Some(QueueAction::RejectItem));
+            let reply = handled.reply.expect("reply");
+            let reply = reply.as_dictionary().expect("dictionary");
+            assert_eq!(reply.get("messageID"), Some(&Value::from(9_u64)));
+            let error = reply
+                .get("error")
+                .and_then(Value::as_dictionary)
+                .expect("error");
+            assert_eq!(error.get("code"), Some(&Value::from(-1002_i64)));
+            assert!(queue.item.is_none());
+            assert_eq!(queue.position(), 0.0);
         }
+    }
+
+    #[test]
+    fn invalid_seek_times_leave_the_current_item_alone() {
+        let mut queue = loaded_queue();
         let mut seek = |time: f64| {
             queue
                 .handle(

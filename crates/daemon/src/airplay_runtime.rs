@@ -241,6 +241,7 @@ impl AirPlayStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AirPlayProgress {
     pub stage: AirPlayStage,
+    control_deadline: Option<Instant>,
     pub event_count: u64,
     pub negotiated_streams: usize,
     pub event_channel_ready: bool,
@@ -277,6 +278,7 @@ impl From<MediaCapabilities> for ReceiverMediaClaims {
 fn initial_airplay_progress(media: ReceiverMediaClaims, input_declared: bool) -> AirPlayProgress {
     AirPlayProgress {
         stage: AirPlayStage::Listening,
+        control_deadline: None,
         event_count: 0,
         negotiated_streams: 0,
         event_channel_ready: false,
@@ -292,6 +294,23 @@ fn initial_airplay_progress(media: ReceiverMediaClaims, input_declared: bool) ->
 }
 
 type SharedProgress = Arc<Mutex<AirPlayProgress>>;
+
+fn check_control_deadline(progress: &SharedProgress, now: Instant) -> Result<(), String> {
+    let mut current = progress
+        .lock()
+        .map_err(|_| "AirPlay progress unavailable")?;
+    if current.stage == AirPlayStage::Listening
+        && current
+            .control_deadline
+            .is_some_and(|deadline| now >= deadline)
+    {
+        current.stage = AirPlayStage::Failed;
+        return Err(format!(
+            "iPhone did not connect to AirPlay within {CONTROL_SETUP_TIMEOUT:?} of wired CarPlay start"
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputTerminal {
@@ -1107,10 +1126,17 @@ impl AirPlayRuntime {
         &self.metadata
     }
 
+    pub(crate) fn wired_start_sent(&self) {
+        if let Ok(mut progress) = self.progress.lock() {
+            progress.control_deadline = Some(Instant::now() + CONTROL_SETUP_TIMEOUT);
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> AirPlayProgress {
         let snapshot = self.progress.lock().map_or(
             AirPlayProgress {
                 stage: AirPlayStage::Failed,
+                control_deadline: None,
                 event_count: 0,
                 negotiated_streams: 0,
                 event_channel_ready: false,
@@ -1289,7 +1315,8 @@ fn run_listener<S: MfiSigner>(
                 .inspect_err(|_| set_stage(progress, AirPlayStage::Failed));
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(accept_poll);
+                check_control_deadline(progress, Instant::now())?;
+                thread::sleep(accept_poll.min(MAXIMUM_DEVICE_WAIT));
             }
             Err(error) => {
                 return fail_progress(
@@ -3200,6 +3227,26 @@ mod tests {
     }
 
     #[test]
+    fn only_an_unanswered_wired_start_expires_the_listener() {
+        let progress = Arc::new(Mutex::new(initial_airplay_progress(
+            ReceiverMediaClaims::default(),
+            false,
+        )));
+        let now = Instant::now();
+        let deadline = now + CONTROL_SETUP_TIMEOUT;
+        check_control_deadline(&progress, deadline).expect("no start sent yet");
+        progress.lock().expect("progress").control_deadline = Some(deadline);
+        check_control_deadline(&progress, now).expect("still waiting");
+        assert!(check_control_deadline(&progress, deadline).is_err());
+        assert_eq!(
+            progress.lock().expect("progress").stage,
+            AirPlayStage::Failed
+        );
+        set_stage(&progress, AirPlayStage::Connected);
+        check_control_deadline(&progress, deadline).expect("already connected");
+    }
+
+    #[test]
     fn display_status_tracks_the_receiver_until_recording() {
         use crate::{ConnectionStep, DisplayStatus};
 
@@ -3265,6 +3312,7 @@ mod tests {
     fn progress() -> SharedProgress {
         Arc::new(Mutex::new(AirPlayProgress {
             stage: AirPlayStage::Connected,
+            control_deadline: None,
             event_count: 0,
             negotiated_streams: 0,
             event_channel_ready: false,

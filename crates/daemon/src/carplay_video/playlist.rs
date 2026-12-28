@@ -375,6 +375,13 @@ fn without_blocking_reload(line: &str) -> String {
     format!("#EXT-X-SERVER-CONTROL:{}", kept.join(","))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum VariantKind {
+    Video,
+    Unknown,
+    AudioOnly,
+}
+
 #[derive(Debug)]
 struct Variant<'a> {
     tag: &'a str,
@@ -382,14 +389,14 @@ struct Variant<'a> {
     audio_group: Option<&'a str>,
     decodable: bool,
     hevc: bool,
-    has_video: bool,
+    kind: VariantKind,
     dolby_audio: bool,
     height: Option<u32>,
     bandwidth: u64,
 }
 
 impl Variant<'_> {
-    fn cost(&self) -> (bool, bool, bool, u8, u32, u64) {
+    fn cost(&self) -> (VariantKind, bool, bool, u8, u32, u64) {
         let (size, distance) = match self.height {
             Some(height) if height <= MAXIMUM_VARIANT_HEIGHT => {
                 (0, MAXIMUM_VARIANT_HEIGHT - height)
@@ -403,7 +410,7 @@ impl Variant<'_> {
             self.bandwidth
         };
         (
-            !self.has_video,
+            self.kind,
             self.hevc,
             self.dolby_audio,
             size,
@@ -509,7 +516,8 @@ fn variant<'a>(tag: &'a str, uri: &'a str) -> Variant<'a> {
     let codecs = attributes
         .iter()
         .find(|(name, _)| *name == "CODECS")
-        .map(|(_, value)| unquote(value).to_ascii_lowercase());
+        .map(|(_, value)| unquote(value).trim().to_ascii_lowercase())
+        .filter(|codecs| !codecs.is_empty());
     let has_codec = |list: &[&str]| {
         codecs.as_deref().is_some_and(|codecs| {
             codecs
@@ -519,7 +527,6 @@ fn variant<'a>(tag: &'a str, uri: &'a str) -> Variant<'a> {
     };
     let decodable = !has_codec(&UNSUPPORTED_CODECS);
     let hevc = has_codec(&HEVC_CODECS);
-    let has_video = codecs.is_none() || has_codec(&VIDEO_CODECS);
     let dolby_audio = has_codec(&DOLBY_AUDIO_CODECS);
     let bandwidth = attributes
         .iter()
@@ -534,14 +541,25 @@ fn variant<'a>(tag: &'a str, uri: &'a str) -> Variant<'a> {
         .iter()
         .find(|(name, _)| *name == "RESOLUTION")
         .and_then(|(_, value)| value.split_once('x'))
-        .and_then(|(_, height)| height.parse().ok());
+        .and_then(|(width, height)| {
+            let width = width.parse::<u32>().ok()?;
+            let height = height.parse::<u32>().ok()?;
+            (width > 0 && height > 0).then_some(height)
+        });
+    let kind = if has_codec(&VIDEO_CODECS) || (codecs.is_none() && height.is_some()) {
+        VariantKind::Video
+    } else if codecs.is_none() {
+        VariantKind::Unknown
+    } else {
+        VariantKind::AudioOnly
+    };
     Variant {
         tag,
         uri,
         audio_group,
         decodable,
         hevc,
-        has_video,
+        kind,
         dolby_audio,
         height,
         bandwidth,
@@ -770,6 +788,34 @@ mod tests {
         ] {
             assert_eq!(localize(&base, uri), local);
         }
+    }
+
+    #[test]
+    fn confirmed_video_beats_a_variant_without_codecs_or_usable_resolution() {
+        let unknown = concat!(
+            "#EXT-X-STREAM-INF:BANDWIDTH=64000\naudio.m3u8\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=128000,RESOLUTION=0x0\nplaceholder.m3u8\n",
+        );
+        for attributes in [
+            "RESOLUTION=1280x720,CODECS=\"avc1.64001f,ec-3\"",
+            "CODECS=\"hvc1.2.4.L123.B0,mp4a.40.2\"",
+            "RESOLUTION=1920x1080",
+        ] {
+            let text = format!(
+                "#EXTM3U\n{unknown}#EXT-X-STREAM-INF:BANDWIDTH=2000000,{attributes}\nvideo.m3u8\n"
+            );
+            let filtered = filter_variants(&text);
+            assert_eq!(filtered.matches("#EXT-X-STREAM-INF:").count(), 1);
+            assert!(filtered.contains("video.m3u8"), "{attributes}");
+        }
+    }
+
+    #[test]
+    fn a_variant_without_codecs_is_still_a_fallback_before_audio_only() {
+        let text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS=\"mp4a.40.2\"\naudio.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nunknown.m3u8\n";
+        let filtered = filter_variants(text);
+        assert!(filtered.contains("unknown.m3u8"));
+        assert!(!filtered.contains("audio.m3u8"));
     }
 
     #[test]

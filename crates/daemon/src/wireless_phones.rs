@@ -4,7 +4,7 @@ use std::{
     net::TcpStream,
     os::fd::{AsFd, BorrowedFd},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -371,6 +371,7 @@ fn is_forgotten(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StationOwner {
+    attempt: u64,
     pub(crate) address: String,
     pub(crate) since: Instant,
 }
@@ -378,94 +379,117 @@ pub(crate) struct StationOwner {
 #[derive(Debug, Default)]
 struct Bootstraps {
     next_id: u64,
-    attempt: Option<(u64, StationOwner)>,
+    pending: HashMap<u64, String>,
+    accepted: Vec<StationOwner>,
     stations: HashMap<String, StationOwner>,
-    last_accepted: Option<StationOwner>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct BootstrapLedger(Arc<Mutex<Bootstraps>>);
+impl Bootstraps {
+    fn waiting_for_owner(&mut self, station: Option<&str>) -> bool {
+        self.accepted
+            .retain(|owner| owner.since.elapsed() < BOOTSTRAP_WINDOW);
+        let known = station.and_then(|mac| self.stations.get(mac));
+        // Only accepted offers expire. A live RFCOMM attempt can still succeed
+        // after that window and be the source of an unknown TCP connection.
+        self.pending.values().any(|address| {
+            known.map_or(self.accepted.len() < 2, |owner| &owner.address == address)
+                && !self.accepted.iter().any(|owner| &owner.address == address)
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct BootstrapLedger {
+    state: Mutex<Bootstraps>,
+    changed: Condvar,
+}
 
 impl BootstrapLedger {
     pub(crate) fn begin(&self, address: &str) -> u64 {
-        let mut bootstraps = lock(&self.0);
+        let mut bootstraps = lock(&self.state);
         let id = bootstraps.next_id;
         bootstraps.next_id += 1;
-        bootstraps.attempt = Some((
-            id,
-            StationOwner {
-                address: address.to_owned(),
-                since: Instant::now(),
-            },
-        ));
+        bootstraps.pending.insert(id, address.to_owned());
         id
     }
 
-    pub(crate) fn accepted(&self, id: u64, address: &str) {
-        let now = Instant::now();
-        let mut bootstraps = lock(&self.0);
-        if let Some((current, attempt)) = bootstraps.attempt.as_mut()
-            && *current == id
-        {
-            attempt.since = now;
-        }
-        bootstraps.last_accepted = Some(StationOwner {
-            address: address.to_owned(),
-            since: now,
+    pub(crate) fn accepted(&self, id: u64) -> bool {
+        let mut bootstraps = lock(&self.state);
+        let Some(address) = bootstraps.pending.remove(&id) else {
+            return false;
+        };
+        bootstraps
+            .accepted
+            .retain(|owner| owner.address != address && owner.since.elapsed() < BOOTSTRAP_WINDOW);
+        bootstraps.accepted.push(StationOwner {
+            attempt: id,
+            address,
+            since: Instant::now(),
         });
+        self.changed.notify_all();
+        true
     }
 
     pub(crate) fn abandon(&self, id: u64) {
-        lock(&self.0).attempt.take_if(|(current, _)| *current == id);
+        if lock(&self.state).pending.remove(&id).is_some() {
+            self.changed.notify_all();
+        }
+    }
+
+    pub(crate) fn failed(&self, id: u64) {
+        let mut bootstraps = lock(&self.state);
+        bootstraps.pending.remove(&id);
+        bootstraps.accepted.retain(|owner| owner.attempt != id);
+        self.changed.notify_all();
     }
 
     pub(crate) fn forget(&self, address: &str) {
-        let mut bootstraps = lock(&self.0);
-        bootstraps
-            .attempt
-            .take_if(|(_, attempt)| attempt.address == address);
-        bootstraps
-            .last_accepted
-            .take_if(|owner| owner.address == address);
-    }
-
-    pub(crate) fn last_accepted(&self, address: &str) -> bool {
-        lock(&self.0)
-            .last_accepted
-            .as_ref()
-            .is_some_and(|owner| owner.address == address)
+        let mut bootstraps = lock(&self.state);
+        bootstraps.pending.retain(|_, peer| peer != address);
+        bootstraps.accepted.retain(|owner| owner.address != address);
+        // Keep the old station timestamp so a late TCP retry still fails the forget check.
+        self.changed.notify_all();
     }
 
     pub(crate) fn station_of(&self, address: &str) -> Option<String> {
-        lock(&self.0)
+        lock(&self.state)
             .stations
             .iter()
             .find(|(_, owner)| owner.address == address)
             .map(|(station, _)| station.clone())
     }
 
-    pub(crate) fn owner_of(&self, station: Option<&str>) -> Option<StationOwner> {
-        let mut bootstraps = lock(&self.0);
-        bootstraps
-            .attempt
-            .take_if(|(_, attempt)| attempt.since.elapsed() >= BOOTSTRAP_WINDOW);
-        let known = station.and_then(|station| bootstraps.stations.get(station).cloned());
-        let attempt = bootstraps
-            .attempt
-            .take_if(|(_, attempt)| {
-                known
-                    .as_ref()
-                    .is_none_or(|known| known.address == attempt.address)
+    pub(crate) fn owner_of(&self, station: Option<&str>, wait: Duration) -> Option<StationOwner> {
+        // The TCP handshake can finish before the WPP success event reaches its RFCOMM thread.
+        let (mut bootstraps, outcome) = self
+            .changed
+            .wait_timeout_while(lock(&self.state), wait, |state| {
+                state.waiting_for_owner(station)
             })
-            .map(|(_, attempt)| attempt);
-        let owner = attempt.clone().or(known);
-        if let (Some(station), Some(attempt)) = (station, attempt) {
+            .unwrap_or_else(PoisonError::into_inner);
+        let known = station.and_then(|mac| bootstraps.stations.get(mac));
+        let index = match known {
+            Some(known) => bootstraps
+                .accepted
+                .iter()
+                .position(|owner| owner.address == known.address),
+            // An unresolved second bootstrap could be the source of this TCP connection.
+            None if !outcome.timed_out() && bootstraps.accepted.len() == 1 => Some(0),
+            None => None,
+        };
+        let Some(index) = index else {
+            return known.cloned();
+        };
+        let owner = bootstraps.accepted.swap_remove(index);
+        if let Some(station) = station {
             bootstraps
                 .stations
-                .retain(|_, owner| owner.address != attempt.address);
-            bootstraps.stations.insert(station.to_owned(), attempt);
+                .retain(|_, previous| previous.address != owner.address);
+            bootstraps
+                .stations
+                .insert(station.to_owned(), owner.clone());
         }
-        owner.or_else(|| bootstraps.last_accepted.clone())
+        Some(owner)
     }
 }
 
@@ -640,54 +664,177 @@ mod tests {
         assert_eq!(actions.unless_forgotten(PIXEL, paired_again, || 1), Some(1));
     }
 
-    fn address(owner: Option<StationOwner>) -> Option<String> {
-        owner.map(|owner| owner.address)
+    fn owner(ledger: &BootstrapLedger, station: &str) -> Option<String> {
+        ledger
+            .owner_of(Some(station), Duration::ZERO)
+            .map(|owner| owner.address)
+    }
+
+    #[test]
+    fn an_unaccepted_bootstrap_cannot_steal_another_phones_first_station() {
+        let ledger = BootstrapLedger::default();
+        assert!(ledger.accepted(ledger.begin(PIXEL)));
+        let tablet = ledger.begin(TABLET);
+        assert_eq!(owner(&ledger, "tablet-mac"), None);
+        assert_eq!(ledger.station_of(PIXEL), None);
+        ledger.abandon(tablet);
+        assert_eq!(owner(&ledger, "pixel-mac").as_deref(), Some(PIXEL));
+        ledger.forget(TABLET);
+        assert!(!ledger.accepted(tablet));
+        assert_eq!(ledger.station_of(TABLET), None);
+        assert_eq!(ledger.station_of(PIXEL).as_deref(), Some("pixel-mac"));
+        assert_eq!(owner(&ledger, "pixel-mac").as_deref(), Some(PIXEL));
+    }
+
+    #[test]
+    fn a_slow_but_open_bluetooth_attempt_still_makes_the_station_ambiguous() {
+        let ledger = BootstrapLedger::default();
+        let slow = ledger.begin(TABLET);
+        assert!(ledger.accepted(ledger.begin(PIXEL)));
+        assert_eq!(owner(&ledger, "tablet-mac"), None);
+        assert!(ledger.accepted(slow));
+        assert_eq!(owner(&ledger, "pixel-mac"), None);
+        assert_eq!(ledger.station_of(TABLET), None);
+        assert_eq!(ledger.station_of(PIXEL), None);
+    }
+
+    #[test]
+    fn early_tcp_can_wait_for_a_successful_bootstrap() {
+        let ledger = BootstrapLedger::default();
+        let pixel = ledger.begin(PIXEL);
+        assert_eq!(owner(&ledger, "mac"), None);
+        assert_eq!(ledger.station_of(PIXEL), None);
+        std::thread::scope(|scope| {
+            let connection = scope.spawn(|| ledger.owner_of(Some("mac"), Duration::from_secs(1)));
+            assert!(ledger.accepted(pixel));
+            let phone = connection.join().expect("listener").expect("accepted");
+            assert_eq!(phone.address, PIXEL);
+        });
+        assert_eq!(ledger.station_of(PIXEL).as_deref(), Some("mac"));
+    }
+
+    #[test]
+    fn a_second_acceptance_during_the_tcp_handshake_prevents_a_guess() {
+        let ledger = BootstrapLedger::default();
+        assert!(ledger.accepted(ledger.begin(PIXEL)));
+        let tablet = ledger.begin(TABLET);
+        std::thread::scope(|scope| {
+            let connection = scope.spawn(|| ledger.owner_of(Some("mac"), Duration::from_secs(1)));
+            assert!(ledger.accepted(tablet));
+            assert_eq!(connection.join().expect("listener"), None);
+        });
+        assert_eq!(ledger.station_of(PIXEL), None);
+        assert_eq!(ledger.station_of(TABLET), None);
     }
 
     #[test]
     fn a_station_keeps_its_phone_when_another_one_bootstraps() {
         let ledger = BootstrapLedger::default();
-        ledger.begin(PIXEL);
-        assert_eq!(
-            address(ledger.owner_of(Some("pixel-mac"))).as_deref(),
-            Some(PIXEL)
-        );
+        assert!(ledger.accepted(ledger.begin(PIXEL)));
+        assert_eq!(owner(&ledger, "pixel-mac").as_deref(), Some(PIXEL));
         let tablet = ledger.begin(TABLET);
-        assert_eq!(
-            address(ledger.owner_of(Some("pixel-mac"))).as_deref(),
-            Some(PIXEL)
-        );
-        assert_eq!(
-            address(ledger.owner_of(Some("tablet-mac"))).as_deref(),
-            Some(TABLET)
-        );
-        ledger.accepted(tablet, TABLET);
+        assert_eq!(owner(&ledger, "pixel-mac").as_deref(), Some(PIXEL));
+        assert_eq!(owner(&ledger, "tablet-mac"), None);
+        assert!(ledger.accepted(tablet));
+        assert_eq!(owner(&ledger, "pixel-mac").as_deref(), Some(PIXEL));
+        assert_eq!(owner(&ledger, "tablet-mac").as_deref(), Some(TABLET));
         assert_eq!(ledger.station_of(PIXEL).as_deref(), Some("pixel-mac"));
         assert_eq!(ledger.station_of(TABLET).as_deref(), Some("tablet-mac"));
     }
 
     #[test]
+    fn ambiguous_connections_do_not_consume_either_acceptance() {
+        let ledger = BootstrapLedger::default();
+        assert!(ledger.accepted(ledger.begin(PIXEL)));
+        assert_eq!(owner(&ledger, "pixel-mac").as_deref(), Some(PIXEL));
+        let tablet = ledger.begin(TABLET);
+        let pixel = ledger.begin(PIXEL);
+        assert!(ledger.accepted(pixel));
+        assert!(ledger.accepted(tablet));
+        assert_eq!(owner(&ledger, "new-mac"), None);
+        assert_eq!(ledger.owner_of(None, Duration::ZERO), None);
+        assert_eq!(ledger.station_of(TABLET), None);
+        assert_eq!(owner(&ledger, "pixel-mac").as_deref(), Some(PIXEL));
+        assert_eq!(owner(&ledger, "new-mac").as_deref(), Some(TABLET));
+    }
+
+    #[test]
+    fn a_forgotten_station_needs_a_new_acceptance() {
+        let ledger = BootstrapLedger::default();
+        let actions = UserActions::default();
+        assert!(ledger.accepted(ledger.begin(PIXEL)));
+        let station = || {
+            ledger
+                .owner_of(Some("mac"), Duration::ZERO)
+                .expect("known station")
+        };
+        let old = station();
+        let pending = ledger.begin(PIXEL);
+        actions.record(PIXEL, UserAction::Forget);
+        ledger.forget(PIXEL);
+        assert!(!ledger.accepted(pending));
+        let fresh = ledger.begin(PIXEL);
+        assert_eq!(station(), old);
+        assert!(actions.forgotten_since(PIXEL, station().since));
+        assert!(ledger.accepted(fresh));
+        assert!(!actions.forgotten_since(PIXEL, station().since));
+    }
+
+    #[test]
+    fn a_failed_join_revokes_only_its_own_unconsumed_acceptance() {
+        let ledger = BootstrapLedger::default();
+        let failed = ledger.begin(PIXEL);
+        assert!(ledger.accepted(failed));
+        ledger.failed(failed);
+        assert!(ledger.accepted(ledger.begin(TABLET)));
+        assert_eq!(owner(&ledger, "tablet-mac").as_deref(), Some(TABLET));
+
+        let old = ledger.begin(PIXEL);
+        assert!(ledger.accepted(old));
+        assert!(ledger.accepted(ledger.begin(PIXEL)));
+        ledger.failed(old);
+        assert_eq!(owner(&ledger, "pixel-mac").as_deref(), Some(PIXEL));
+    }
+
+    #[test]
+    fn an_early_connection_after_forgetting_waits_for_the_new_acceptance() {
+        let ledger = BootstrapLedger::default();
+        assert!(ledger.accepted(ledger.begin(PIXEL)));
+        let old = ledger.owner_of(Some("mac"), Duration::ZERO).expect("owner");
+        ledger.forget(PIXEL);
+        let fresh = ledger.begin(PIXEL);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                assert!(ledger.accepted(fresh));
+            });
+            let owner = ledger
+                .owner_of(Some("mac"), Duration::from_secs(1))
+                .expect("new owner");
+            assert_eq!(owner.address, PIXEL);
+            assert!(owner.since > old.since);
+        });
+    }
+
+    #[test]
     fn a_bootstrap_attempt_is_used_once_and_expires_or_fails() {
         let ledger = BootstrapLedger::default();
-        ledger.begin(PIXEL);
-        assert!(ledger.owner_of(None).is_some());
-        assert_eq!(ledger.owner_of(None), None);
-
         let failed = ledger.begin(PIXEL);
         let current = ledger.begin(TABLET);
         ledger.abandon(failed);
-        assert_eq!(address(ledger.owner_of(None)).as_deref(), Some(TABLET));
-        ledger.begin(TABLET);
-        ledger.abandon(current + 1);
-        assert_eq!(ledger.owner_of(None), None);
+        assert!(!ledger.accepted(failed));
+        assert_eq!(ledger.owner_of(None, Duration::ZERO), None);
+        assert!(ledger.accepted(current));
+        let owner = ledger.owner_of(None, Duration::ZERO).expect("accepted");
+        assert_eq!(owner.address, TABLET);
+        assert!(!ledger.accepted(current));
+        assert_eq!(ledger.owner_of(None, Duration::ZERO), None);
 
-        ledger.begin(PIXEL);
-        if let Some((_, attempt)) = lock(&ledger.0).attempt.as_mut() {
-            attempt.since = Instant::now()
-                .checked_sub(BOOTSTRAP_WINDOW)
-                .expect("monotonic clock");
-        }
-        assert_eq!(ledger.owner_of(Some("mac")), None);
+        assert!(ledger.accepted(ledger.begin(PIXEL)));
+        lock(&ledger.state).accepted[0].since = Instant::now()
+            .checked_sub(BOOTSTRAP_WINDOW)
+            .expect("monotonic clock");
+        assert_eq!(ledger.owner_of(Some("mac"), Duration::ZERO), None);
     }
 
     #[test]

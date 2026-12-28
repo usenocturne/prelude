@@ -277,6 +277,7 @@ impl VideoSession {
                 start_seconds,
                 muted,
             } => self.load(&url, start_seconds, muted),
+            QueueAction::RejectItem => self.abandon(),
             QueueAction::SetRate(rate) => {
                 if let Some(player) = self.player.as_mut() {
                     player.set_rate(rate);
@@ -716,6 +717,50 @@ mod tests {
 
     const ALLOWED: &str = "setVideoPlaybackAllowed";
     const SCREEN: &str = "changeModes";
+
+    #[test]
+    fn an_unsupported_replacement_cannot_resume_the_paused_video() {
+        let phone = fake_phone(|_, _| response("application/vnd.apple.mpegurl", "#EXTM3U\n"));
+        let (mut session, received, recorded) = session(16);
+        session.handle(&[
+            negotiated(&["videoPlayback"]),
+            proxy_offer(&phone),
+            insert("http://127.0.0.1:1/first.m3u8"),
+            set_rate(1.0),
+            set_rate(0.0),
+        ]);
+        assert_eq!(names(&received), [ALLOWED, SCREEN]);
+
+        session.handle(&[
+            insert("file:///unsupported.mp4"),
+            set_rate(1.0),
+            stream_message(&[
+                ("type", Value::String("seek".to_owned())),
+                ("time", Value::Real(30.0)),
+            ]),
+        ]);
+        {
+            let recorded = recorded.lock().expect("recorded");
+            assert_eq!(recorded.rates, [1.0, 0.0]);
+            assert_eq!(recorded.started.len(), 1);
+        }
+        assert!(session.player.is_none() && session.gateway.is_none() && session.current.is_none());
+        assert_eq!(session.queue.rate(), 0.0);
+        assert_eq!(session.queue.position(), 0.0);
+        assert!(!session.screen_borrowed);
+        assert_eq!(names(&received), [ALLOWED, SCREEN]);
+
+        session.handle(&[insert("https://cdn.example/next.m3u8"), set_rate(1.0)]);
+        let recorded = recorded.lock().expect("recorded");
+        assert_eq!(recorded.started.len(), 2);
+        assert!(
+            recorded.started[1]
+                .0
+                .ends_with("/~/https/cdn.example/next.m3u8")
+        );
+        assert_eq!(recorded.rates, [1.0, 0.0, 1.0]);
+        assert_eq!(names(&received), [ALLOWED, SCREEN]);
+    }
 
     #[test]
     fn failed_videos_give_the_screen_back() {

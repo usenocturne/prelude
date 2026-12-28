@@ -3427,6 +3427,9 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
     }
     let hevc_decoder = LinuxVideoBackend::hevc_available();
     let chooser = video_codecs.clone();
+    // A disconnect in the same poll as discovery can discard PhoneIdentified.
+    let hevc_phone = Arc::new(std::sync::OnceLock::new());
+    let offered_hevc = Arc::clone(&hevc_phone);
     let video_codec = VideoCodecChooser::new(move |phone| {
         let key = phone_key(phone);
         let (codec, reason) = chooser.choose(&key, hevc_decoder);
@@ -3438,6 +3441,9 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
             device_brand = phone.device_brand.as_deref().unwrap_or(""),
             "Android Auto video codec selected"
         );
+        if codec == VideoCodec::H265 {
+            let _ = offered_hevc.set(key);
+        }
         codec
     });
     let session_config = SessionConfig {
@@ -3462,12 +3468,12 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
 
     let mut media: Option<LiveMedia> = None;
     let mut disconnect_reason = None;
+    let mut poll_io_failed = false;
     let mut shutdown_started = false;
     let mut pending_voice_session = None;
     let mut pending_microphone = None;
     let mut first_video = None;
     let mut hevc_failure: Option<String> = None;
-    let mut hevc_phone: Option<String> = None;
     let mut pairing_phone: Option<(String, Instant, bool)> = None;
     let session_result = (|| {
         while session.is_alive() {
@@ -3511,6 +3517,8 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
                     prelude_android_auto_protocol::Error::UnadvertisedVideoCodec { .. }
                 ) {
                     hevc_failure = Some(format!("video setup was not accepted: {error}"));
+                } else if matches!(error, prelude_android_auto_protocol::Error::Io(_)) {
+                    poll_io_failed = true;
                 }
                 format!("polling Android Auto Protocol failed: {error}")
             })?;
@@ -3534,13 +3542,12 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
                     progress.protocol_events = progress.protocol_events.saturating_add(1);
                 });
                 match event {
-                    Event::PhoneIdentified { phone, video_codec } => {
+                    Event::PhoneIdentified { .. } => {
                         tracing::info!(
                             ?driver_position,
                             density_dpi = config.ui_density_dpi,
                             "advertised Android Auto display"
                         );
-                        hevc_phone = (video_codec == VideoCodec::H265).then(|| phone_key(&phone));
                     }
                     Event::Connected => {
                         if media.is_none() {
@@ -3854,11 +3861,26 @@ fn run_protocol<T: std::io::Read + std::io::Write + Send>(
         }
     })();
 
-    if let (Some(phone), Err(_)) = (hevc_phone.as_deref(), &session_result)
-        && let Some(reason) =
-            hevc_failure.or_else(|| media.as_mut().and_then(|media| media.video_failure.take()))
+    if let Some(phone) = hevc_phone.get()
+        && session_result.is_err()
+        && !shutdown.is_requested()
     {
-        video_codecs.record_hevc_failure(phone, &reason);
+        let reason =
+            hevc_failure.or_else(|| media.as_mut().and_then(|media| media.video_failure.take()));
+        if let Some(reason) = reason {
+            video_codecs.record_hevc_failure(phone, &reason);
+        } else {
+            let stage = session.trace().closed_in.unwrap_or_else(|| session.state());
+            let lost = poll_io_failed
+                || matches!(
+                    disconnect_reason,
+                    Some(DisconnectReason::PeerClosed | DisconnectReason::PingTimeout)
+                );
+            let rendered = media
+                .as_ref()
+                .is_some_and(|media| media.first_frame_rendered);
+            video_codecs.record_interruption(phone, stage, lost && !rendered);
+        }
     }
     let media_result = media.map_or(Ok(()), LiveMedia::shutdown);
     Ok((session_result.and(media_result), session.into_inner()))

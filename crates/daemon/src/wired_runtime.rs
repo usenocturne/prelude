@@ -287,6 +287,31 @@ struct RuntimeFailure {
     detail: String,
 }
 
+#[cfg(any(target_os = "linux", test))]
+impl RuntimeFailure {
+    #[cfg(target_os = "linux")]
+    fn stop_ncm(self, ncm: WiredNcm) -> Self {
+        let bridge_stopped = ncm.kind() == NcmCarrierKind::Userspace && !ncm.is_alive();
+        match ncm.stop() {
+            Ok(()) => self,
+            Err(error) => self.with_ncm_error(&error, bridge_stopped),
+        }
+    }
+
+    fn with_ncm_error(mut self, error: &CarrierError, bridge_stopped: bool) -> Self {
+        let reason = sanitized_carrier_error(error);
+        if bridge_stopped {
+            // A failed bridge cancels the iAP2 driver through the shared token.
+            self.component = FailureComponent::Ncm;
+            self.detail = format!("{reason}; {}", self.detail);
+        } else {
+            self.detail.push_str("; NCM cleanup failed: ");
+            self.detail.push_str(&reason);
+        }
+        self
+    }
+}
+
 impl WiredCarkitRuntime {
     pub fn from_config(config: &DaemonConfig) -> Result<Self> {
         Self::from_config_with_display(
@@ -1342,14 +1367,11 @@ fn run_live_worker(
                         detail.push_str("; AirPlay cleanup failed: ");
                         detail.push_str(&error);
                     }
-                    if let Err(error) = ncm.stop() {
-                        detail.push_str("; NCM cleanup failed: ");
-                        detail.push_str(&sanitized_carrier_error(&error));
-                    }
-                    WorkerOutcome::Failed(RuntimeFailure {
+                    let failure = RuntimeFailure {
                         component: FailureComponent::Iap2,
                         detail,
-                    })
+                    };
+                    WorkerOutcome::Failed(failure.stop_ncm(ncm))
                 }
             };
         }
@@ -1371,12 +1393,17 @@ fn run_live_worker(
         || cancellation.is_cancelled(),
     );
     match result {
-        Ok(start) => WorkerOutcome::Active(Box::new(ActiveSession {
-            session,
-            airplay,
-            ncm,
-            start,
-        })),
+        Ok(start) => {
+            if start == StartDisposition::Sent {
+                airplay.wired_start_sent();
+            }
+            WorkerOutcome::Active(Box::new(ActiveSession {
+                session,
+                airplay,
+                ncm,
+                start,
+            }))
+        }
         Err(error) => {
             let component = if progress
                 .lock()
@@ -1404,11 +1431,7 @@ fn run_live_worker(
                         detail.push_str("; AirPlay cleanup failed: ");
                         detail.push_str(&cleanup);
                     }
-                    if let Err(cleanup) = ncm.stop() {
-                        detail.push_str("; NCM cleanup failed: ");
-                        detail.push_str(&sanitized_carrier_error(&cleanup));
-                    }
-                    WorkerOutcome::Failed(RuntimeFailure { component, detail })
+                    WorkerOutcome::Failed(RuntimeFailure { component, detail }.stop_ncm(ncm))
                 }
             }
         }
@@ -1464,13 +1487,10 @@ fn fail_ncm_and_disconnect(
     stream: prelude_usb_carkit::CarkitByteStream,
     ncm: WiredNcm,
     component: FailureComponent,
-    mut detail: String,
+    detail: String,
 ) -> WorkerOutcome {
-    if let Err(error) = ncm.stop() {
-        detail.push_str("; NCM cleanup failed: ");
-        detail.push_str(&sanitized_carrier_error(&error));
-    }
-    fail_and_disconnect(carrier, stream, component, detail)
+    let failure = RuntimeFailure { component, detail }.stop_ncm(ncm);
+    fail_and_disconnect(carrier, stream, failure.component, failure.detail)
 }
 
 #[cfg(target_os = "linux")]
@@ -1902,6 +1922,24 @@ mod tests {
         );
         reconnect.record_success();
         assert_eq!(reconnect.remaining(start), None);
+    }
+
+    #[test]
+    fn failed_bridge_takes_priority_over_the_negotiation_it_cancelled() {
+        let interrupted = || RuntimeFailure {
+            component: FailureComponent::Iap2,
+            detail: "cancelled during availability".to_owned(),
+        };
+        let error = CarrierError::Ncm("USB write stalled".to_owned());
+        let failure = interrupted().with_ncm_error(&error, true);
+        assert_eq!(failure.component, FailureComponent::Ncm);
+        assert!(failure.detail.starts_with(&error.to_string()));
+        assert!(failure.detail.ends_with("cancelled during availability"));
+
+        let cleanup = interrupted().with_ncm_error(&error, false);
+        assert_eq!(cleanup.component, FailureComponent::Iap2);
+        assert!(cleanup.detail.starts_with("cancelled during availability"));
+        assert!(cleanup.detail.contains("NCM cleanup failed"));
     }
 
     #[test]
