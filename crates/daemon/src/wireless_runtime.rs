@@ -374,7 +374,7 @@ pub struct WirelessService {
     passkeys: PairingPasskeys,
     page_now: Arc<AtomicBool>,
     hand_back: Arc<AtomicBool>,
-    usb_ended: Arc<AtomicBool>,
+    reset_bluetooth: Arc<AtomicBool>,
     usb_projection: Arc<UsbGate>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -399,7 +399,7 @@ impl WirelessService {
         let usb_projection = Arc::new(UsbGate::default());
         let actions = UserActions::default();
         let hand_back = Arc::new(AtomicBool::new(false));
-        let usb_ended = Arc::new(AtomicBool::new(false));
+        let reset_bluetooth = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let state_dir = wireless_state_dir(&config.state_dir);
         let hands_free = HandsFree::new(
@@ -480,7 +480,7 @@ impl WirelessService {
                 platform_state_dir: config.state_dir.clone(),
                 page_now: Arc::clone(&page_now),
                 hand_back: Arc::clone(&hand_back),
-                usb_ended: Arc::clone(&usb_ended),
+                reset_bluetooth: Arc::clone(&reset_bluetooth),
                 usb_projection: Arc::clone(&usb_projection),
                 stop: Arc::clone(&stop),
             };
@@ -506,7 +506,7 @@ impl WirelessService {
             passkeys,
             page_now,
             hand_back,
-            usb_ended,
+            reset_bluetooth,
             usb_projection,
             stop,
             threads,
@@ -556,7 +556,7 @@ impl WirelessService {
             tracing::info!("a phone is projecting over USB; taking the wireless hotspot down");
         } else {
             tracing::info!("USB projection ended; restoring the wireless hotspot");
-            self.usb_ended.store(true, Ordering::Release);
+            self.reset_bluetooth.store(true, Ordering::Release);
             self.hand_back.store(true, Ordering::Release);
             self.page_now.store(true, Ordering::Release);
         }
@@ -641,6 +641,23 @@ fn response_to_ended_session(
         EndedSessionResponse::Ignore
     } else {
         EndedSessionResponse::Rebootstrap
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BluetoothReset {
+    NotNeeded,
+    Deferred,
+    Now,
+}
+
+const fn bluetooth_reset(requested: bool, first_page: bool, bootstrapping: bool) -> BluetoothReset {
+    if !requested {
+        BluetoothReset::NotNeeded
+    } else if first_page && bootstrapping {
+        BluetoothReset::Deferred
+    } else {
+        BluetoothReset::Now
     }
 }
 
@@ -1112,7 +1129,7 @@ struct BluetoothDispatch {
     platform_state_dir: PathBuf,
     page_now: Arc<AtomicBool>,
     hand_back: Arc<AtomicBool>,
-    usb_ended: Arc<AtomicBool>,
+    reset_bluetooth: Arc<AtomicBool>,
     usb_projection: Arc<UsbGate>,
     stop: Arc<AtomicBool>,
 }
@@ -1281,6 +1298,7 @@ impl BluetoothDispatch {
         let kicked = self
             .directory
             .kick_android_auto_station("unexpected Android Auto disconnect");
+        self.reset_bluetooth.store(true, Ordering::Release);
         self.hand_back.store(true, Ordering::Release);
         self.page_now.store(true, Ordering::Release);
         tracing::info!(
@@ -1319,21 +1337,41 @@ impl BluetoothDispatch {
         if !enabled {
             return;
         }
+        let bluetooth_reset = if phone.kind == PhoneKind::AndroidAuto {
+            bluetooth_reset(
+                self.reset_bluetooth.load(Ordering::Acquire),
+                hand_back,
+                self.directory.bootstraps.in_progress(&phone.address),
+            )
+        } else {
+            BluetoothReset::NotNeeded
+        };
+        if bluetooth_reset == BluetoothReset::Deferred {
+            tracing::info!(
+                peer = phone.address,
+                "the phone is already restarting wireless Android Auto; leaving Bluetooth connected"
+            );
+            return;
+        }
         if hand_back {
             if let Ok(mut focus) = self.focus.lock()
                 && focus.is_none()
             {
                 *focus = Some((phone.address.clone(), Instant::now() + HAND_BACK_FOCUS));
             }
-            if phone.kind == PhoneKind::AndroidAuto && self.usb_ended.swap(false, Ordering::AcqRel)
-            {
-                service.control().disconnect(&phone.address);
-            }
             tracing::info!(
                 peer = phone.address,
                 kind = phone.kind.as_str(),
                 "calling back the phone that was used last"
             );
+        }
+        if bluetooth_reset == BluetoothReset::Now {
+            self.reset_bluetooth.store(false, Ordering::Release);
+            tracing::info!(
+                peer = phone.address,
+                "reconnecting Bluetooth so the phone starts wireless Android Auto again"
+            );
+            service.control().disconnect(&phone.address);
         }
         tracing::debug!(
             peer = phone.address,
@@ -1630,6 +1668,17 @@ mod tests {
         assert_eq!(respond(false, false, true), EndedSessionResponse::Ignore);
         assert_eq!(respond(true, true, false), EndedSessionResponse::Ignore);
         assert_eq!(respond(false, true, false), EndedSessionResponse::Ignore);
+    }
+
+    #[test]
+    fn a_restarting_phone_keeps_bluetooth_for_one_page_only() {
+        assert_eq!(bluetooth_reset(true, true, false), BluetoothReset::Now);
+        assert_eq!(bluetooth_reset(true, true, true), BluetoothReset::Deferred);
+        assert_eq!(bluetooth_reset(true, false, true), BluetoothReset::Now);
+        assert_eq!(
+            bluetooth_reset(false, true, false),
+            BluetoothReset::NotNeeded
+        );
     }
 
     #[test]

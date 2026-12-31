@@ -451,6 +451,15 @@ impl BootstrapLedger {
         self.changed.notify_all();
     }
 
+    pub(crate) fn in_progress(&self, address: &str) -> bool {
+        let bootstraps = lock(&self.state);
+        bootstraps.pending.values().any(|peer| peer == address)
+            || bootstraps
+                .accepted
+                .iter()
+                .any(|owner| owner.address == address && owner.since.elapsed() < BOOTSTRAP_WINDOW)
+    }
+
     pub(crate) fn station_of(&self, address: &str) -> Option<String> {
         lock(&self.state)
             .stations
@@ -684,6 +693,21 @@ mod tests {
         assert_eq!(ledger.station_of(TABLET), None);
         assert_eq!(ledger.station_of(PIXEL).as_deref(), Some("pixel-mac"));
         assert_eq!(owner(&ledger, "pixel-mac").as_deref(), Some(PIXEL));
+    }
+
+    #[test]
+    fn a_bootstrap_is_in_progress_until_its_session_connects() {
+        let ledger = BootstrapLedger::default();
+        assert!(!ledger.in_progress(PIXEL));
+        let attempt = ledger.begin(PIXEL);
+        assert!(ledger.in_progress(PIXEL));
+        assert!(!ledger.in_progress(TABLET));
+        assert!(ledger.accepted(attempt));
+        assert!(ledger.in_progress(PIXEL));
+        assert_eq!(owner(&ledger, "pixel-mac").as_deref(), Some(PIXEL));
+        assert!(!ledger.in_progress(PIXEL));
+        ledger.abandon(ledger.begin(PIXEL));
+        assert!(!ledger.in_progress(PIXEL));
     }
 
     #[test]

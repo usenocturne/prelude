@@ -629,6 +629,10 @@ async fn run_device_command(connection: &Connection, adapter_path: &str, command
         }
         DeviceCommand::Disconnect(peer) => {
             let path = device_path(adapter_path, &peer);
+            if !device_flag(connection, &path, "Connected").await {
+                tracing::debug!(peer, "the phone is already disconnected from Bluetooth");
+                return;
+            }
             match call(connection, &path, "org.bluez.Device1", "Disconnect", &()).await {
                 Ok(()) => tracing::info!(peer, "disconnected Bluetooth from the phone"),
                 Err(error) => tracing::warn!(peer, %error, "disconnecting the phone failed"),
