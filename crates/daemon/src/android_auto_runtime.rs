@@ -370,8 +370,7 @@ impl AndroidAutoRuntime {
             ));
         }
         let dock = config.airplay.dock;
-        let mut android_auto = config.android_auto.clone();
-        android_auto.ui_density_dpi = dock.android_auto_density_dpi(android_auto.ui_density_dpi);
+        let android_auto = config.android_auto.clone();
         let requested_route = requested_audio_route(&android_auto, &config.media);
         Ok(Self {
             config: android_auto,
@@ -3902,29 +3901,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn saved_dock_sets_android_auto_layout_without_changing_the_shared_density() {
+    fn android_auto_uses_the_saved_dock_side_and_exact_density() {
         let Some(mut config) = crate::config::tests::live_config(include_str!(
             "../../../image/meta-prelude/recipes-core/prelude/files/config-dev.toml"
         )) else {
             return;
         };
-        for (dock, position, density) in [
-            ("left", DriverPosition::Left, 171),
-            ("right", DriverPosition::Right, 171),
-            ("bottom", DriverPosition::Center, 170),
+        for (dock, position) in [
+            ("left", DriverPosition::Left),
+            ("right", DriverPosition::Right),
+            ("bottom", DriverPosition::Center),
         ] {
-            let settings: crate::RuntimeSettings = toml::from_str(&format!(
-                "carplay_dock = \"{dock}\"\nreported_dpi = 170\ndpi_customized = true"
-            ))
-            .expect("saved dock");
-            settings.apply_to_config(&mut config).expect("settings");
-            let runtime = AndroidAutoRuntime::from_config(&config).expect("runtime");
-            assert_eq!(runtime.driver_position, position);
-            assert_eq!(runtime.config.ui_density_dpi, density);
-            assert_eq!(
-                crate::RuntimeSettings::from_config(&config).reported_dpi,
-                170
-            );
+            for density in [100, 113, 170, 171, 480] {
+                let settings: crate::RuntimeSettings = toml::from_str(&format!(
+                    "carplay_dock = \"{dock}\"\nreported_dpi = {density}\ndpi_customized = true"
+                ))
+                .expect("saved dock");
+                settings.apply_to_config(&mut config).expect("settings");
+                let runtime = AndroidAutoRuntime::from_config(&config).expect("runtime");
+                assert_eq!(runtime.driver_position, position);
+                assert_eq!(runtime.config.ui_density_dpi, density);
+            }
         }
     }
 
