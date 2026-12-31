@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
@@ -12,7 +13,8 @@ use std::{
 
 use super::{
     http,
-    playlist::{self, Remote},
+    phone_loader::{Loaded, PhoneLoader},
+    playlist::{self, Remote, Scheme},
     proxy::Proxy,
 };
 
@@ -30,6 +32,7 @@ pub(crate) enum GatewayNotice {
 pub(crate) struct Gateway {
     address: SocketAddr,
     offset: Arc<Mutex<f64>>,
+    live: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -38,11 +41,14 @@ pub(crate) struct Gateway {
 struct Start {
     seconds: f64,
     offset: Arc<Mutex<f64>>,
+    live: Arc<AtomicBool>,
+    described: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Gateway {
     pub(crate) fn open(
         proxy: Arc<Proxy>,
+        loader: Arc<PhoneLoader>,
         notices: SyncSender<GatewayNotice>,
         start_seconds: f64,
     ) -> io::Result<Self> {
@@ -50,18 +56,31 @@ impl Gateway {
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let offset = Arc::new(Mutex::new(0.0));
+        let live = Arc::new(AtomicBool::new(false));
         let start = Start {
             seconds: start_seconds,
             offset: Arc::clone(&offset),
+            live: Arc::clone(&live),
+            described: Arc::default(),
         };
         let stopped = Arc::new(AtomicBool::new(false));
         let worker_stopped = Arc::clone(&stopped);
         let worker = thread::Builder::new()
             .name("prelude-video-gateway".to_owned())
-            .spawn(move || accept_loop(&listener, &proxy, &notices, &start, &worker_stopped))?;
+            .spawn(move || {
+                accept_loop(
+                    &listener,
+                    &proxy,
+                    &loader,
+                    &notices,
+                    &start,
+                    &worker_stopped,
+                )
+            })?;
         Ok(Self {
             address,
             offset,
+            live,
             stopped,
             worker: Some(worker),
         })
@@ -69,6 +88,10 @@ impl Gateway {
 
     pub(crate) fn offset_seconds(&self) -> f64 {
         self.offset.lock().map_or(0.0, |offset| *offset)
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.live.load(Ordering::Acquire)
     }
 
     pub(crate) fn local_url(&self, remote_url: &str) -> Option<String> {
@@ -88,6 +111,7 @@ impl Drop for Gateway {
 fn accept_loop(
     listener: &TcpListener,
     proxy: &Arc<Proxy>,
+    loader: &Arc<PhoneLoader>,
     notices: &SyncSender<GatewayNotice>,
     start: &Start,
     stopped: &AtomicBool,
@@ -96,12 +120,13 @@ fn accept_loop(
         match listener.accept() {
             Ok((stream, _)) => {
                 let proxy = Arc::clone(proxy);
+                let loader = Arc::clone(loader);
                 let notices = notices.clone();
                 let start = start.clone();
                 let spawned = thread::Builder::new()
                     .name("prelude-video-fetch".to_owned())
                     .spawn(move || {
-                        if let Err(error) = serve(stream, &proxy, &notices, &start) {
+                        if let Err(error) = serve(stream, &proxy, &loader, &notices, &start) {
                             tracing::debug!(%error, "CarPlay video fetch ended early");
                         }
                     });
@@ -121,6 +146,7 @@ fn accept_loop(
 fn serve(
     mut player: TcpStream,
     proxy: &Proxy,
+    loader: &PhoneLoader,
     notices: &SyncSender<GatewayNotice>,
     start: &Start,
 ) -> io::Result<()> {
@@ -137,6 +163,27 @@ fn serve(
     let Some(remote) = playlist::remote_for_local(path) else {
         return reply_status(&mut player, 404, "Not Found");
     };
+    if remote.scheme == Scheme::YouTube {
+        if method != "GET" {
+            return reply_status(&mut player, 405, "Method Not Allowed");
+        }
+        return match loader.fetch(&remote.url()) {
+            Ok(Loaded::Body(body)) => {
+                serve_playlist(&mut player, &remote, "", &body, notices, start)
+            }
+            Ok(Loaded::Redirect(location)) => player.write_all(
+                relayed_head(
+                    &format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0"),
+                    &remote,
+                )
+                .as_bytes(),
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "the iPhone did not supply a video playlist");
+                reply_status(&mut player, 502, "Bad Gateway")
+            }
+        };
+    }
     let mut upstream = match proxy.connect(&remote) {
         Ok(upstream) => upstream,
         Err(error) => {
@@ -206,6 +253,20 @@ fn serve_playlist(
         );
         let _ = notices.try_send(GatewayNotice::FairPlayProtected);
     }
+    if let Some(live) = playlist::is_live(&text) {
+        start.live.store(live, Ordering::Release);
+    }
+    if start
+        .described
+        .lock()
+        .is_ok_and(|mut described| described.insert(remote.target.clone()))
+    {
+        tracing::info!(
+            playlist = %playlist::describe(&text),
+            "CarPlay video playlist loaded"
+        );
+    }
+    let text = playlist::expand_condensed(&text).map_or(text, std::borrow::Cow::Owned);
     let trimmed = playlist::trim_to(&text, start.seconds);
     let text = match trimmed {
         Some((trimmed, skipped)) => {
@@ -265,7 +326,14 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::carplay_video::proxy::tests::{fake_phone, response};
+    use crate::carplay_video::{
+        phone_loader::tests::{answer_to, sent_message},
+        proxy::tests::{fake_phone, response},
+    };
+
+    fn silent_loader() -> Arc<PhoneLoader> {
+        Arc::new(PhoneLoader::new(mpsc::sync_channel(1).0))
+    }
 
     fn fetch(url: &str) -> String {
         let rest = url.strip_prefix("http://").expect("local url");
@@ -291,7 +359,7 @@ mod tests {
         });
         let proxy = Arc::new(Proxy::from_offer(&phone.offer, 0).expect("proxy"));
         let (notices, _notices) = mpsc::sync_channel(4);
-        let gateway = Gateway::open(proxy, notices, 0.0).expect("gateway");
+        let gateway = Gateway::open(proxy, silent_loader(), notices, 0.0).expect("gateway");
         let playlist_url = gateway
             .local_url("http://127.0.0.1:58539/master.m3u8")
             .expect("local url");
@@ -308,6 +376,37 @@ mod tests {
     }
 
     #[test]
+    fn youtube_playlists_come_from_the_phone() {
+        let phone = fake_phone(|_, _| response("text/plain", "never"));
+        let proxy = Arc::new(Proxy::from_offer(&phone.offer, 0).expect("proxy"));
+        let (events, received) = mpsc::sync_channel(4);
+        let loader = Arc::new(PhoneLoader::new(events));
+        loader.use_stream(3);
+        let answering = Arc::clone(&loader);
+        let answers = thread::spawn(move || {
+            for body in [
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS=\"avc1.4d401f\"\nmlhls://localhost/itag/93/mediadata.m3u8\n",
+                "#EXTM3U\n#YT-EXT-CONDENSED-URL:BASE-URI=\"https://r1.example/v\",PARAMS=\"sq\",PREFIX=\"s/\"\n#EXTINF:5,\ns/1\n",
+            ] {
+                let (message, _) = sent_message(&received).expect("request");
+                answering.answer(&answer_to(&message, 200, body));
+            }
+        });
+        let (notices, _notices) = mpsc::sync_channel(4);
+        let gateway = Gateway::open(proxy, loader, notices, 0.0).expect("gateway");
+        let url = gateway
+            .local_url("mlhls://localhost/master.m3u8")
+            .expect("local url");
+        let answer = fetch(&url);
+        assert!(answer.contains("\n/~/mlhls/localhost/itag/93/mediadata.m3u8\n"));
+        let answer = fetch(&url.replace("master.m3u8", "itag/93/mediadata.m3u8"));
+        assert!(answer.contains("\n/~/https/r1.example/v/sq/1\n"));
+        assert!(gateway.is_live());
+        answers.join().expect("answers");
+        assert_eq!(phone.connects.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn fairplay_playlists_raise_a_notice() {
         let phone = fake_phone(|_, _| {
             response(
@@ -317,7 +416,7 @@ mod tests {
         });
         let proxy = Arc::new(Proxy::from_offer(&phone.offer, 0).expect("proxy"));
         let (notices, received) = mpsc::sync_channel(4);
-        let gateway = Gateway::open(proxy, notices, 0.0).expect("gateway");
+        let gateway = Gateway::open(proxy, silent_loader(), notices, 0.0).expect("gateway");
         fetch(&gateway.local_url("http://127.0.0.1:1/x.m3u8").expect("url"));
         assert_eq!(
             received.recv_timeout(Duration::from_secs(2)),
@@ -330,7 +429,7 @@ mod tests {
         let phone = fake_phone(|_, _| response("text/plain", "never"));
         let proxy = Arc::new(Proxy::from_offer(&phone.offer, 0).expect("proxy"));
         let (notices, _received) = mpsc::sync_channel(4);
-        let gateway = Gateway::open(proxy, notices, 0.0).expect("gateway");
+        let gateway = Gateway::open(proxy, silent_loader(), notices, 0.0).expect("gateway");
         let answer = fetch(&format!("http://{}/etc/passwd", gateway.address));
         assert!(answer.starts_with("HTTP/1.1 404"));
         assert_eq!(phone.connects.load(std::sync::atomic::Ordering::SeqCst), 0);

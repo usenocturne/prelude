@@ -67,6 +67,7 @@ impl Player for GstPlayer {
             position: status.position_seconds,
             duration: status.duration_seconds,
             buffered_percent: status.buffered_percent,
+            live: false,
         }
     }
 }

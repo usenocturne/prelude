@@ -10,7 +10,10 @@ use prelude_control::VideoProxyOffer;
 use prelude_tls_psk::ExternalPsk;
 use zeroize::Zeroizing;
 
-use super::{http, playlist::Remote};
+use super::{
+    http,
+    playlist::{Remote, Scheme},
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -91,7 +94,7 @@ impl Proxy {
             )));
         }
         let tunnel = http::Prefixed::new(early, tunnel);
-        if !remote.secure {
+        if remote.scheme != Scheme::Https {
             return Ok(Box::new(tunnel));
         }
         let mut connector =

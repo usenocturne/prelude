@@ -10,9 +10,41 @@ const VIDEO_CODECS: [&str; 4] = ["avc1", "avc3", "hvc1", "hev1"];
 const DOLBY_AUDIO_CODECS: [&str; 2] = ["ac-3", "ec-3"];
 const UNSIZED_VARIANT_BANDWIDTH: u64 = 3_000_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scheme {
+    Http,
+    Https,
+    YouTube,
+}
+
+impl Scheme {
+    const ALL: [Self; 3] = [Self::Http, Self::Https, Self::YouTube];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+            Self::YouTube => "mlhls",
+        }
+    }
+
+    fn default_port(self) -> u16 {
+        match self {
+            Self::Http | Self::YouTube => 80,
+            Self::Https => 443,
+        }
+    }
+
+    fn split(url: &str) -> Option<(Self, &str)> {
+        let (name, rest) = url.split_once("://")?;
+        let scheme = Self::ALL.into_iter().find(|scheme| scheme.name() == name)?;
+        Some((scheme, rest))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Remote {
-    pub(crate) secure: bool,
+    pub(crate) scheme: Scheme,
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) target: String,
@@ -20,20 +52,16 @@ pub(crate) struct Remote {
 
 impl Remote {
     pub(crate) fn parse(url: &str) -> Option<Self> {
-        let (secure, rest) = if let Some(rest) = url.strip_prefix("https://") {
-            (true, rest)
-        } else {
-            (false, url.strip_prefix("http://")?)
-        };
+        let (scheme, rest) = Scheme::split(url)?;
         let rest = rest.split('#').next()?;
         let (authority, target) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
         let authority = authority.rsplit('@').next()?;
-        let (host, port) = split_authority(authority, if secure { 443 } else { 80 })?;
+        let (host, port) = split_authority(authority, scheme.default_port())?;
         if host.is_empty() {
             return None;
         }
         Some(Self {
-            secure,
+            scheme,
             host,
             port,
             target: if target.starts_with('/') {
@@ -50,8 +78,7 @@ impl Remote {
         } else {
             self.host.clone()
         };
-        let default = if self.secure { 443 } else { 80 };
-        if self.port == default {
+        if self.port == self.scheme.default_port() {
             host
         } else {
             format!("{host}:{}", self.port)
@@ -67,19 +94,19 @@ impl Remote {
         format!("{host}:{}", self.port)
     }
 
-    fn scheme(&self) -> &'static str {
-        if self.secure { "https" } else { "http" }
-    }
-
-    #[cfg(test)]
     pub(crate) fn url(&self) -> String {
-        format!("{}://{}{}", self.scheme(), self.authority(), self.target)
+        format!(
+            "{}://{}{}",
+            self.scheme.name(),
+            self.authority(),
+            self.target
+        )
     }
 
     pub(crate) fn local_path(&self) -> String {
         format!(
             "{LOCAL_PREFIX}{}/{}{}",
-            self.scheme(),
+            self.scheme.name(),
             self.authority(),
             self.target
         )
@@ -109,9 +136,6 @@ pub(crate) fn local_path(url: &str) -> Option<String> {
 pub(crate) fn remote_for_local(path: &str) -> Option<Remote> {
     let rest = path.strip_prefix(LOCAL_PREFIX)?;
     let (scheme, rest) = rest.split_once('/')?;
-    if !matches!(scheme, "http" | "https") {
-        return None;
-    }
     Remote::parse(&format!("{scheme}://{rest}"))
 }
 
@@ -271,6 +295,77 @@ impl<'a> ByteRange<'a> {
     }
 }
 
+const CONDENSED_TAG: &str = "#YT-EXT-CONDENSED-URL:";
+
+pub(crate) fn expand_condensed(text: &str) -> Option<String> {
+    let tag = text.lines().find(|line| line.starts_with(CONDENSED_TAG))?;
+    let attributes = attributes(tag_value(tag.trim_end_matches('\r')));
+    let value = |wanted: &str| {
+        attributes
+            .iter()
+            .find(|(name, _)| *name == wanted)
+            .map(|(_, value)| unquote(value))
+            .filter(|value| !value.is_empty())
+    };
+    let base = value("BASE-URI")?.trim_end_matches('/');
+    let names: Vec<&str> = value("PARAMS")?.split(',').map(str::trim).collect();
+    let prefix = value("PREFIX")?;
+    let mut output = String::with_capacity(text.len() * 2);
+    for line in text.lines().map(|line| line.trim_end_matches('\r')) {
+        if line == tag.trim_end_matches('\r') {
+            continue;
+        }
+        let values: Option<Vec<&str>> = line
+            .strip_prefix(prefix)
+            .map(|rest| rest.splitn(names.len(), '/').collect());
+        match values.filter(|values| values.len() == names.len()) {
+            Some(values) => {
+                output.push_str(base);
+                for (name, value) in names.iter().zip(values) {
+                    for part in [name, value] {
+                        output.push('/');
+                        output.push_str(part);
+                    }
+                }
+            }
+            None => output.push_str(line),
+        }
+        output.push('\n');
+    }
+    Some(output)
+}
+
+pub(crate) fn is_live(text: &str) -> Option<bool> {
+    text.contains("#EXTINF:")
+        .then(|| !text.contains("#EXT-X-ENDLIST"))
+}
+
+pub(crate) fn describe(text: &str) -> String {
+    let variants: Vec<String> = text
+        .lines()
+        .filter(|line| line.starts_with("#EXT-X-STREAM-INF:"))
+        .map(|line| {
+            attributes(tag_value(line.trim_end_matches('\r')))
+                .into_iter()
+                .filter(|(name, _)| matches!(*name, "RESOLUTION" | "CODECS" | "AUDIO"))
+                .map(|(_, value)| unquote(value))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    if !variants.is_empty() {
+        return format!("variants={variants:?}");
+    }
+    let count = |tag: &str| text.lines().filter(|line| line.starts_with(tag)).count();
+    format!(
+        "segments={} fragmented={} complete={} condensed={}",
+        count("#EXTINF:"),
+        count("#EXT-X-MAP:") > 0,
+        count("#EXT-X-ENDLIST") > 0,
+        count(CONDENSED_TAG) > 0
+    )
+}
+
 pub(crate) fn rewrite(base: &Remote, text: &str) -> String {
     let filtered = filter_variants(text);
     let mut output = String::with_capacity(filtered.len() + 256);
@@ -293,16 +388,20 @@ pub(crate) fn rewrite(base: &Remote, text: &str) -> String {
 }
 
 pub(crate) fn localize(base: &Remote, uri: &str) -> String {
-    let absolute = if uri.starts_with("http://") || uri.starts_with("https://") {
+    let absolute = if Scheme::split(uri).is_some() {
         uri.to_owned()
     } else if let Some(rest) = uri.strip_prefix("//") {
-        format!("{}://{rest}", base.scheme())
+        format!("{}://{rest}", base.scheme.name())
     } else if uri.starts_with('/') {
-        format!("{}://{}{uri}", base.scheme(), base.authority())
+        format!("{}://{}{uri}", base.scheme.name(), base.authority())
     } else if climbs(uri) && !has_scheme(uri) {
         let path = base.target.split('?').next().unwrap_or("/");
         let directory = &path[..path.rfind('/').map_or(0, |index| index + 1)];
-        format!("{}://{}{directory}{uri}", base.scheme(), base.authority())
+        format!(
+            "{}://{}{directory}{uri}",
+            base.scheme.name(),
+            base.authority()
+        )
     } else {
         return uri.to_owned();
     };
@@ -609,11 +708,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn condensed_youtube_segments_are_expanded() {
+        let text = "#EXTM3U\n#YT-EXT-CONDENSED-URL:BASE-URI=\"https://r1.example/videoplayback/id/a\",PARAMS=\"begin,len,sq\",PREFIX=\"s/\"\n#EXTINF:5,\ns/0/5000/1\n#EXTINF:5,\ns/5000/5000/2/file/seg.ts\n#EXTINF:5,\ns/short\n#EXT-X-ENDLIST\n";
+        assert_eq!(
+            expand_condensed(text).expect("condensed"),
+            "#EXTM3U\n#EXTINF:5,\nhttps://r1.example/videoplayback/id/a/begin/0/len/5000/sq/1\n#EXTINF:5,\nhttps://r1.example/videoplayback/id/a/begin/5000/len/5000/sq/2/file/seg.ts\n#EXTINF:5,\ns/short\n#EXT-X-ENDLIST\n"
+        );
+        assert_eq!(expand_condensed("#EXTM3U\n#EXTINF:5,\na.ts\n"), None);
+    }
+
+    #[test]
+    fn descriptions_name_formats_but_no_addresses() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS=\"avc1.4d401f,mp4a.40.2\",RESOLUTION=640x360\nmlhls://localhost/secret\n";
+        assert_eq!(
+            describe(master),
+            r#"variants=["avc1.4d401f,mp4a.40.2 640x360"]"#
+        );
+        assert_eq!(
+            describe("#EXTM3U\n#EXTINF:5,\nhttps://secret/a.ts\n#EXT-X-ENDLIST\n"),
+            "segments=1 fragmented=false complete=true condensed=false"
+        );
+    }
+
+    #[test]
     fn urls_round_trip_through_local_paths() {
         for url in [
             "http://127.0.0.1:58539/master.m3u8?token=a",
             "https://cdn.example.com/v/1/index.m3u8",
             "http://[fe80::1]:8080/a.ts",
+            "mlhls://localhost/itag/93/mediadata.m3u8",
         ] {
             let path = local_path(url).expect("local path");
             assert!(path.starts_with("/~/"));

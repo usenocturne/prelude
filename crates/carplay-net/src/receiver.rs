@@ -308,6 +308,7 @@ impl std::fmt::Debug for ReceiverEncryptionKeys {
 #[derive(Debug, Clone)]
 struct NegotiatedStream {
     descriptor: StreamDescriptor,
+    data_stream_id: Option<u64>,
 }
 
 pub struct AirPlayReceiver<S: MfiSigner> {
@@ -519,8 +520,12 @@ impl<S: MfiSigner> AirPlayReceiver<S> {
         if !content_type_is(request, PLIST_CONTENT_TYPE) || request.body.is_empty() {
             return self.reject(400, "Bad Request", "invalid command plist content type");
         }
-        let Ok(dictionary) = plist_codec::decode_dictionary(&request.body, self.limits.plist)
-        else {
+        let limits = PlistLimits {
+            maximum_encoded_bytes: self.limits.maximum_body_bytes,
+            maximum_data_bytes: self.limits.maximum_body_bytes,
+            ..self.limits.plist
+        };
+        let Ok(dictionary) = plist_codec::decode_dictionary(&request.body, limits) else {
             return self.reject(400, "Bad Request", "malformed command plist");
         };
         let event = if dictionary.contains_key("type") {
@@ -1030,13 +1035,18 @@ impl<S: MfiSigner> AirPlayReceiver<S> {
         let response_body =
             streams_setup_response(&negotiated, &data_stream_ids, self.limits.plist)?;
         let mut events = Vec::with_capacity(negotiated.len());
-        for (descriptor, ports) in negotiated {
+        for ((descriptor, ports), data_stream_id) in negotiated.into_iter().zip(data_stream_ids) {
             events.push(ReceiverEvent::StreamNegotiated {
                 stream: descriptor.clone(),
                 ports,
             });
-            self.streams
-                .insert(descriptor.key(), NegotiatedStream { descriptor });
+            self.streams.insert(
+                descriptor.key(),
+                NegotiatedStream {
+                    descriptor,
+                    data_stream_id,
+                },
+            );
         }
         if self.state != ReceiverState::Recording {
             self.state = ReceiverState::StreamsConfigured;
@@ -1256,14 +1266,18 @@ impl<S: MfiSigner> AirPlayReceiver<S> {
             Err(_) => return self.reject(400, "Bad Request", "malformed TEARDOWN streams"),
         };
         let mut removed = Vec::new();
-        self.streams.retain(|key, _| {
-            let remove = selectors.iter().any(|selector| selector.matches(*key));
+        self.streams.retain(|key, stream| {
+            let remove = selectors.iter().any(|selector| selector.matches(stream));
             if remove {
                 removed.push(*key);
             }
             !remove
         });
-        if removed.is_empty() {
+        if removed.is_empty()
+            && selectors
+                .iter()
+                .any(|selector| selector.stream_type != DATA_CHANNEL_STREAM_TYPE)
+        {
             return self.reject(454, "Session Not Found", "TEARDOWN named no active stream");
         }
         self.state = if self.state == ReceiverState::Recording {
@@ -1528,6 +1542,13 @@ fn parse_streams(dictionary: &Dictionary, maximum: usize) -> Result<Vec<StreamDe
                 .and_then(parse_stream)
         })
         .collect()
+}
+
+pub fn describe_stream_request(body: &[u8]) -> String {
+    plist_codec::decode_dictionary(body, PlistLimits::default()).map_or_else(
+        |_| "whole session".to_owned(),
+        |body| describe_streams(&body),
+    )
 }
 
 fn describe_streams(dictionary: &Dictionary) -> String {
@@ -1816,15 +1837,20 @@ fn parse_rtp_info(header: &str) -> Result<FlushPoint> {
 struct TeardownSelector {
     stream_type: u16,
     connection_id: Option<u64>,
+    data_stream_id: Option<u64>,
 }
 
 impl TeardownSelector {
-    const fn matches(self, key: StreamKey) -> bool {
-        self.stream_type == key.stream_type
-            && match self.connection_id {
-                Some(connection_id) => connection_id == key.connection_id,
-                None => true,
-            }
+    fn matches(self, stream: &NegotiatedStream) -> bool {
+        let key = stream.descriptor.key();
+        if self.stream_type != key.stream_type {
+            return false;
+        }
+        match (self.data_stream_id, self.connection_id) {
+            (Some(id), _) => stream.data_stream_id == Some(id),
+            (None, Some(id)) => key.connection_id == id,
+            (None, None) => !matches!(stream.descriptor, StreamDescriptor::DataChannel(_)),
+        }
     }
 }
 
@@ -1850,10 +1876,18 @@ fn parse_teardown_selectors(
             .ok_or_else(|| Error::InvalidRtsp("TEARDOWN stream has no type".to_owned()))?
             .try_into()
             .map_err(|_| Error::InvalidRtsp("TEARDOWN stream type exceeds u16".to_owned()))?;
-        let connection_id = optional_u64_identifier(stream, "streamConnectionID")?;
+        let mut connection_id = optional_u64_identifier(stream, "streamConnectionID")?;
+        let mut data_stream_id = None;
+        if stream_type == DATA_CHANNEL_STREAM_TYPE {
+            data_stream_id = optional_u64_identifier(stream, "streamID")?;
+            if connection_id.is_none() {
+                connection_id = optional_u64_identifier(stream, "seed")?;
+            }
+        }
         selectors.push(TeardownSelector {
             stream_type,
             connection_id,
+            data_stream_id,
         });
     }
     Ok(selectors)
@@ -3001,6 +3035,37 @@ mod tests {
             }]
         );
 
+        let playlist = vec![b'x'; 2 * 1024 * 1024];
+        let mut params = Dictionary::new();
+        params.insert("data".to_owned(), Value::Data(playlist.clone()));
+        let mut large = Dictionary::new();
+        large.insert("params".to_owned(), Value::Dictionary(params));
+        let mut encoded = Vec::new();
+        Value::Dictionary(large)
+            .to_writer_binary(&mut encoded)
+            .expect("plist");
+        let mut message = request(
+            "POST",
+            "/command",
+            7,
+            Some(PLIST_CONTENT_TYPE),
+            false,
+            encoded,
+        );
+        message
+            .headers
+            .insert("x-apple-streamid".to_owned(), "1".to_owned());
+        let output = receiver
+            .handle(&message, ControlTransport::Encrypted, &mut ports)
+            .expect("large stream message");
+        assert_eq!(
+            output.events,
+            vec![ReceiverEvent::StreamMessage {
+                stream_id: 1,
+                payload: playlist,
+            }]
+        );
+
         let mut stranger = request(
             "POST",
             "/command",
@@ -3176,6 +3241,7 @@ mod tests {
                     descriptor.key(),
                     NegotiatedStream {
                         descriptor: descriptor.clone(),
+                        data_stream_id: None,
                     },
                 );
                 assert!(previous.is_none(), "{descriptor:?} reused a live key");
@@ -3190,6 +3256,65 @@ mod tests {
         assert_eq!(negotiate(vec![message(), message(), socket(4)]), [5, 6, 7]);
         assert_eq!(negotiate(vec![socket(9)]), [8]);
         assert_eq!(negotiate(vec![message()]), [10]);
+    }
+
+    #[test]
+    fn closing_the_video_channel_leaves_the_other_data_channels_open() {
+        let mut ports = FixedPorts;
+        let (_temporary, mut receiver) = video_receiver();
+        authenticate(&mut receiver, &mut ports, 1);
+        offer_session(&mut receiver, &mut ports, &["videoPlayback"]);
+        let mut send = |method: &str, cseq: u64, stream: &[(&str, Value)]| {
+            let mut entries: Dictionary = stream
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                .collect();
+            entries.insert(
+                "type".to_owned(),
+                Value::from(u64::from(DATA_CHANNEL_STREAM_TYPE)),
+            );
+            let mut body = Dictionary::new();
+            body.insert(
+                "streams".to_owned(),
+                Value::Array(vec![Value::Dictionary(entries)]),
+            );
+            let output = receiver
+                .handle(
+                    &request(
+                        method,
+                        "/",
+                        cseq,
+                        Some(PLIST_CONTENT_TYPE),
+                        true,
+                        encoded_dictionary(body),
+                    ),
+                    ControlTransport::Encrypted,
+                    &mut ports,
+                )
+                .expect(method);
+            assert_eq!(output.response.status, 200);
+            receiver
+                .active_streams()
+                .map(|stream| matches!(stream, StreamDescriptor::MessageChannel(_)))
+                .collect::<Vec<_>>()
+        };
+        let video = [(
+            "clientTypeUUID",
+            Value::String(VIDEO_PLAYBACK_CLIENT_TYPE.to_owned()),
+        )];
+        assert_eq!(send("SETUP", 4, &[("seed", Value::from(77_u64))]), [false]);
+        assert_eq!(send("SETUP", 5, &video).len(), 2);
+        assert_eq!(
+            send("TEARDOWN", 6, &[("streamID", Value::from(2_u64))]),
+            [false]
+        );
+        assert_eq!(send("SETUP", 7, &video).len(), 2);
+        assert_eq!(send("TEARDOWN", 8, &[]), [false]);
+        assert_eq!(
+            send("TEARDOWN", 9, &[("streamID", Value::from(2_u64))]),
+            [false]
+        );
+        assert!(send("TEARDOWN", 10, &[("streamID", Value::from(1_u64))]).is_empty());
     }
 
     #[test]

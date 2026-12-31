@@ -144,7 +144,7 @@ YouTube can be opened from the app drawer. Other apps may or may not be supporte
 
 #### CarPlay
 
-On iOS 26.4 and later, you can AirPlay video from your iPhone to Prelude. Start a video, tap the AirPlay button, and choose your car. Prelude decodes the stream itself and shows it full screen, and the sound plays through your USB DAC. Stop the video on your iPhone to get back to CarPlay.
+On iOS 26.4 and later, you can AirPlay video from your iPhone to Prelude. Start a video, tap the AirPlay button, and choose your car. Prelude decodes the stream itself and shows it full screen. Phone audio must be toggled off for this feature to work. Stop the video on your iPhone to get back to CarPlay.
 
 Only unprotected video plays. Content protected with FairPlay DRM, which includes most shows and films in the Apple TV app, can't be decoded on the Car Thing. 
 

@@ -12,6 +12,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video::{VideoFrameExt, VideoFrameRef, VideoInfo};
 
+use super::ts_continuity::TsContinuity;
 use super::{
     PCM_INPUT_CHANNELS, PCM_INPUT_SAMPLE_RATE, PcmRoute, caps_without_unsupported_colorimetry,
     gst_error, make, set_checked,
@@ -23,6 +24,7 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 const VIDEO_QUEUE_NS: u64 = 2_000_000_000;
 const SCALER_THREADS: u32 = 2;
 const RESUME_PERCENT: u8 = 50;
+const LONGEST_FILL: Duration = Duration::from_secs(2);
 const CLOCK_ALIGNMENT_THRESHOLD: gst::ClockTime = gst::ClockTime::from_seconds(1);
 const CLOCK_ALIGNMENT_MARGIN: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 const MAXIMUM_SEEK_SECONDS: f64 = 1e9;
@@ -51,7 +53,7 @@ struct Counters {
 #[derive(Debug, Default)]
 struct Shared {
     wanted_playing: bool,
-    filling: bool,
+    filling_since: Option<Instant>,
     started: bool,
     ready: bool,
     ended: bool,
@@ -76,26 +78,30 @@ impl Shared {
     }
 
     fn target_state(&self) -> gst::State {
-        if self.wanted_playing && !self.filling {
+        if self.wanted_playing && self.filling_since.is_none() {
             gst::State::Playing
         } else {
             gst::State::Paused
         }
     }
 
-    fn update_filling(&mut self, starved: bool) -> bool {
+    fn update_filling(&mut self, starved: bool, now: Instant) -> bool {
         let Some(percent) = self.buffered_percent else {
             return false;
         };
-        let filling = if !self.started {
-            percent < 100
-        } else if self.filling {
-            percent < RESUME_PERCENT
+        let was_filling = self.filling_since.is_some();
+        let short = percent < RESUME_PERCENT;
+        let waited = self
+            .filling_since
+            .is_some_and(|since| now.duration_since(since) >= LONGEST_FILL);
+        let filling = if was_filling {
+            short && (starved || !waited)
         } else {
-            starved && percent < RESUME_PERCENT
+            short && (starved || !self.started)
         };
-        self.started |= percent == 100;
-        std::mem::replace(&mut self.filling, filling) != filling
+        self.started |= !filling;
+        self.filling_since = filling.then(|| self.filling_since.unwrap_or(now));
+        was_filling != filling
     }
 }
 
@@ -205,6 +211,7 @@ impl UrlVideoPlayer {
             count_decoded_video(&video_input, Arc::clone(&counters));
             align_to_clock(&pipeline, [&video_input, &audio_input]);
             link_decoded_pads(&pipeline, &source, video_input, audio_input);
+            join_hls_segments(&pipeline);
             adapt_hardware_decoders(&pipeline);
             install_video_renderer(
                 &video_sink,
@@ -238,6 +245,7 @@ impl UrlVideoPlayer {
             commands: Mutex::new(()),
         });
         start_at_pending_position(&playback);
+        warm_up_hardware_decoders(&playback.pipeline);
         let worker_playback = Arc::clone(&playback);
         let bus_worker = thread::Builder::new()
             .name("prelude-url-video".to_owned())
@@ -406,6 +414,14 @@ fn link_decoded_pads(
     video: gst::Element,
     audio: gst::Element,
 ) {
+    let inputs = [video.clone(), audio.clone()];
+    source.connect_no_more_pads(move |_| {
+        for sink in inputs.iter().filter_map(|input| input.static_pad("sink")) {
+            if !sink.is_linked() {
+                sink.send_event(gst::event::Eos::new());
+            }
+        }
+    });
     let pipeline = pipeline.downgrade();
     source.connect_pad_added(move |_, pad| {
         let media = pad_media(pad);
@@ -437,6 +453,43 @@ fn link_decoded_pads(
             }
         }
     });
+}
+
+fn join_hls_segments(pipeline: &gst::Pipeline) {
+    let hls = AtomicBool::new(false);
+    pipeline.connect_deep_element_added(move |_, _, element| {
+        let Some(factory) = element.factory() else {
+            return;
+        };
+        if factory.name().starts_with("hlsdemux") {
+            hls.store(true, Ordering::Release);
+        } else if factory.name() == "tsdemux"
+            && hls.load(Ordering::Acquire)
+            && let Some(sink) = element.static_pad("sink")
+        {
+            keep_packets_continuous(&sink);
+        }
+    });
+}
+
+fn keep_packets_continuous(sink: &gst::Pad) {
+    let continuity = Mutex::new(TsContinuity::default());
+    sink.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_FLUSH,
+        move |_, info| {
+            let mut continuity = continuity.lock().unwrap_or_else(PoisonError::into_inner);
+            match info.data.as_mut() {
+                Some(gst::PadProbeData::Buffer(buffer)) => {
+                    if let Ok(mut data) = buffer.make_mut().map_writable() {
+                        continuity.renumber(data.as_mut_slice());
+                    }
+                }
+                Some(gst::PadProbeData::Event(_)) => continuity.restart(),
+                _ => {}
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
 }
 
 fn adapt_hardware_decoders(pipeline: &gst::Pipeline) {
@@ -509,6 +562,56 @@ fn seek_before_decoding(sink: &gst::Pad, playback: &Arc<Playback>) {
             gst::PadProbeReturn::Ok
         },
     );
+}
+
+fn warm_up_hardware_decoders(pipeline: &gst::Pipeline) {
+    pipeline.connect_deep_element_added(|_, _, element| {
+        if element
+            .factory()
+            .is_some_and(|factory| factory.name() == "v4l2h264dec")
+        {
+            repeat_first_keyframe(element);
+        }
+    });
+}
+fn repeat_first_keyframe(decoder: &gst::Element) {
+    let (Some(sink), Some(source)) = (decoder.static_pad("sink"), decoder.static_pad("src")) else {
+        return;
+    };
+    let cold = Arc::new(AtomicBool::new(true));
+    let discard = Arc::new(AtomicBool::new(false));
+    let discarded = Arc::clone(&discard);
+    sink.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_FLUSH,
+        move |pad, info| {
+            match &info.data {
+                Some(gst::PadProbeData::Buffer(buffer))
+                    if !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
+                        && cold.swap(false, Ordering::AcqRel) =>
+                {
+                    discard.store(true, Ordering::Release);
+                    if let Err(error) = pad.chain(buffer.copy()) {
+                        tracing::debug!(?error, "the video decoder refused its warm-up keyframe");
+                    }
+                }
+                Some(gst::PadProbeData::Event(event))
+                    if event.type_() == gst::EventType::FlushStop =>
+                {
+                    discard.store(false, Ordering::Release);
+                    cold.store(true, Ordering::Release);
+                }
+                _ => {}
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
+    source.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        if discarded.swap(false, Ordering::AcqRel) {
+            gst::PadProbeReturn::Drop
+        } else {
+            gst::PadProbeReturn::Ok
+        }
+    });
 }
 
 fn keep_presentation_times(sink: &gst::Pad) {
@@ -694,7 +797,7 @@ fn watch_bus(bus: &gst::Bus, playback: &Playback, counters: &Counters) {
             state.buffered_percent =
                 Some(u8::try_from(buffering.percent().clamp(0, 100)).unwrap_or(100));
         }
-        if state.update_filling(output_starved(pipeline)) && state.wanted_playing {
+        if state.update_filling(output_starved(pipeline), Instant::now()) && state.wanted_playing {
             let target = state.target_state();
             tracing::info!(
                 percent = ?state.buffered_percent,
@@ -842,7 +945,7 @@ fn log_status(pipeline: &gst::Pipeline, shared: &Mutex<Shared>, counters: &Count
         ?current,
         ?pending,
         wanted_playing = state.wanted_playing,
-        filling = state.filling,
+        filling = state.filling_since.is_some(),
         buffered_percent = ?state.buffered_percent,
         ready = state.ready,
         failed = state.failed,
@@ -935,7 +1038,21 @@ mod tests {
              location={0}/segment%05d.ts playlist-location={0}/index.m3u8",
             directory.display()
         );
-        let pipeline = gst::parse::launch(&description).expect("HLS writer");
+        run_hls_writer(&description);
+    }
+
+    fn write_hls_audio(directory: &Path) {
+        run_hls_writer(&format!(
+            "audiotestsrc num-buffers=250 samplesperbuffer=1024 ! audio/x-raw,rate=48000,channels=2 ! \
+             avenc_aac ! aacparse ! hls.audio \
+             hlssink2 name=hls target-duration=1 playlist-length=0 max-files=0 \
+             location={0}/segment%05d.ts playlist-location={0}/index.m3u8",
+            directory.display()
+        ));
+    }
+
+    fn run_hls_writer(description: &str) {
+        let pipeline = gst::parse::launch(description).expect("HLS writer");
         pipeline.set_state(gst::State::Playing).expect("write HLS");
         let bus = pipeline.bus().expect("bus");
         let message = bus
@@ -954,6 +1071,7 @@ mod tests {
     fn serve(directory: PathBuf) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let port = listener.local_addr().expect("address").port();
+        let opened = Instant::now();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
@@ -966,7 +1084,14 @@ mod tests {
                     let request = String::from_utf8_lossy(&request[..length]);
                     let path = request.split(' ').nth(1).unwrap_or("/");
                     let file = directory.join(path.trim_start_matches('/'));
-                    let Ok(body) = std::fs::read(&file) else {
+                    let live = path == "/live.m3u8";
+                    let body = if live {
+                        std::fs::read_to_string(directory.join("index.m3u8"))
+                            .map(|text| live_window(&text, opened.elapsed()).into_bytes())
+                    } else {
+                        std::fs::read(&file)
+                    };
+                    let Ok(body) = body else {
                         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         return;
                     };
@@ -1001,6 +1126,24 @@ mod tests {
             }
         });
         port
+    }
+
+    fn live_window(playlist: &str, open_for: Duration) -> String {
+        let lines: Vec<&str> = playlist.lines().collect();
+        let segments: Vec<&[&str]> = lines
+            .windows(2)
+            .filter(|pair| pair[0].starts_with("#EXTINF:"))
+            .collect();
+        let end = (3 + open_for.as_secs() as usize).min(segments.len());
+        let start = end.saturating_sub(4);
+        let mut text = format!(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{start}\n"
+        );
+        for segment in &segments[start..end] {
+            text.push_str(&segment.join("\n"));
+            text.push('\n');
+        }
+        text
     }
 
     fn mixer() -> gst::Pipeline {
@@ -1079,6 +1222,243 @@ mod tests {
     }
 
     #[test]
+    fn plays_a_live_playlist_and_reports_the_end_of_a_finished_one() {
+        gst::init().expect("GStreamer");
+        let missing = missing_elements();
+        if !missing.is_empty() {
+            eprintln!("SKIP live playback: missing {missing:?}");
+            return;
+        }
+        let directory = tempfile::tempdir().expect("directory");
+        write_hls(directory.path(), false);
+        let port = serve(directory.path().to_path_buf());
+        let play = |playlist: &str, done: &dyn Fn(&UrlVideoPlayer, bool) -> bool| {
+            let display = LinuxDisplayHandle::detached_for_test();
+            let player = UrlVideoPlayer::start(
+                &format!("http://127.0.0.1:{port}/{playlist}"),
+                0.0,
+                false,
+                display.clone(),
+                None,
+            )
+            .expect("player");
+            player.set_playing(true);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !done(&player, display.latest_video_for_test().is_some()) {
+                assert!(!player.has_failed(), "{playlist} failed");
+                assert!(Instant::now() < deadline, "{playlist} got stuck");
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        play("live.m3u8", &|player, shown| {
+            shown && player.status().playing && player.status().position_seconds > Some(1.0)
+        });
+        play("index.m3u8", &|player, _| player.status().ended);
+    }
+
+    #[test]
+    fn plays_separate_audio_and_video_playlists() {
+        gst::init().expect("GStreamer");
+        let missing = missing_elements();
+        if !missing.is_empty() {
+            eprintln!("SKIP separate audio playback: missing {missing:?}");
+            return;
+        }
+        let directory = tempfile::tempdir().expect("directory");
+        for name in ["video", "audio"] {
+            std::fs::create_dir(directory.path().join(name)).expect("rendition directory");
+        }
+        write_hls(&directory.path().join("video"), false);
+        write_hls_audio(&directory.path().join("audio"));
+        std::fs::write(
+            directory.path().join("master.m3u8"),
+            "#EXTM3U\n#EXT-X-VERSION:6\n\
+             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Default\",DEFAULT=YES,AUTOSELECT=YES,URI=\"/audio/index.m3u8\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=900000,CODECS=\"avc1.42c01e,mp4a.40.2\",RESOLUTION=640x360,AUDIO=\"234\"\n\
+             /video/index.m3u8\n",
+        )
+        .expect("master playlist");
+        let port = serve(directory.path().to_path_buf());
+        let mixer = mixer();
+        let audio = PcmRoute::new(PcmInput::attach(&mixer).expect("mixer input"));
+        let display = LinuxDisplayHandle::detached_for_test();
+        let player = UrlVideoPlayer::start(
+            &format!("http://127.0.0.1:{port}/master.m3u8"),
+            0.0,
+            false,
+            display.clone(),
+            Some(audio),
+        )
+        .expect("player");
+        player.set_playing(true);
+        let audio_linked = || {
+            player
+                .playback
+                .pipeline
+                .by_name("url-audio-volume")
+                .and_then(|volume| volume.static_pad("sink")?.current_caps())
+                .is_some()
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline
+            && (display.latest_video_for_test().is_none()
+                || !audio_linked()
+                || player.status().position_seconds.unwrap_or(0.0) < 1.0)
+        {
+            assert!(!player.has_failed(), "playback failed");
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(display.latest_video_for_test().is_some(), "no video");
+        assert!(audio_linked(), "no audio");
+        assert!(player.status().position_seconds.unwrap_or(0.0) >= 1.0);
+        drop(player);
+        mixer.set_state(gst::State::Null).expect("stop mixer");
+    }
+
+    fn like_youtube(segment: &Path) -> Vec<u8> {
+        let mut data = std::fs::read(segment).expect("segment");
+        let mut next = std::collections::BTreeMap::new();
+        let mut video = None;
+        for packet in data.chunks_exact_mut(188) {
+            let pid = u16::from_be_bytes([packet[1] & 0x1f, packet[2]]);
+            let counter = next.entry(pid).or_insert(0_u8);
+            packet[3] = (packet[3] & 0xf0) | *counter;
+            if packet[3] & 0x10 != 0 {
+                *counter = (*counter + 1) & 0x0f;
+            }
+            if let Some(start) = packet.windows(4).position(|bytes| bytes == [0, 0, 1, 0xe0])
+                && pid != 0
+                && packet[1] & 0x40 != 0
+            {
+                packet[start + 4..start + 6].fill(0);
+                video = Some(pid);
+            }
+        }
+        let video = video.expect("video packets");
+        while next[&video] != 0 {
+            let counter = next[&video];
+            let mut filler = [0xff_u8; 188];
+            filler[..6].copy_from_slice(&[
+                0x47,
+                (video >> 8) as u8,
+                video as u8,
+                0x30 | counter,
+                183,
+                0,
+            ]);
+            data.extend_from_slice(&filler);
+            next.insert(video, (counter + 1) & 0x0f);
+        }
+        data
+    }
+
+    #[test]
+    fn segments_that_end_in_filler_packets_keep_every_frame() {
+        gst::init().expect("GStreamer");
+        let missing = missing_elements();
+        if !missing.is_empty() {
+            eprintln!("SKIP segment joining: missing {missing:?}");
+            return;
+        }
+        let directory = tempfile::tempdir().expect("directory");
+        write_hls(directory.path(), false);
+        let mut segments = 0;
+        for entry in std::fs::read_dir(directory.path()).expect("segments") {
+            let path = entry.expect("segment").path();
+            if path.extension().is_some_and(|kind| kind == "ts") {
+                std::fs::write(&path, like_youtube(&path)).expect("segment");
+                segments += 1;
+            }
+        }
+        assert!(segments > 3);
+        let port = serve(directory.path().to_path_buf());
+        let display = LinuxDisplayHandle::detached_for_test();
+        let player = UrlVideoPlayer::start(
+            &format!("http://127.0.0.1:{port}/index.m3u8"),
+            0.0,
+            false,
+            display,
+            None,
+        )
+        .expect("player");
+        let frames = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&frames);
+        player
+            .playback
+            .pipeline
+            .by_name("url-video-queue")
+            .and_then(|queue| queue.static_pad("sink"))
+            .expect("video queue")
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+        player.set_playing(true);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline && frames.load(Ordering::Relaxed) < 149 {
+            assert!(!player.has_failed(), "playback failed");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let frames = frames.load(Ordering::Relaxed);
+        assert!(frames >= 149, "only {frames} of 150 frames were decoded");
+    }
+
+    #[test]
+    fn a_warmed_up_decoder_gets_its_first_keyframe_twice_and_shows_it_once() {
+        gst::init().expect("GStreamer");
+        let missing = missing_elements();
+        if !missing.is_empty() || gst::ElementFactory::find("avdec_h264").is_none() {
+            eprintln!("SKIP decoder warm-up: missing {missing:?}");
+            return;
+        }
+        let pipeline = gst::parse::launch(
+            "videotestsrc num-buffers=40 ! video/x-raw,width=320,height=240,framerate=30/1 ! \
+             x264enc key-int-max=20 bframes=2 ! h264parse ! \
+             avdec_h264 name=decoder ! fakesink name=out sync=false",
+        )
+        .expect("pipeline")
+        .downcast::<gst::Pipeline>()
+        .expect("pipeline");
+        let decoder = pipeline.by_name("decoder").expect("decoder");
+        repeat_first_keyframe(&decoder);
+        let times = |element: &str| {
+            let times = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&times);
+            pipeline
+                .by_name(element)
+                .and_then(|element| element.static_pad("sink"))
+                .expect("sink")
+                .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                    if let Some(pts) = info.buffer().and_then(|buffer| buffer.pts()) {
+                        seen.lock().expect("times").push(pts);
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+            times
+        };
+        let (decoded, shown) = (times("decoder"), times("out"));
+        pipeline.set_state(gst::State::Playing).expect("play");
+        let ended = pipeline
+            .bus()
+            .expect("bus")
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(20),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("finished");
+        assert!(matches!(ended.view(), gst::MessageView::Eos(_)));
+        pipeline.set_state(gst::State::Null).expect("stop");
+        let (decoded, shown) = (
+            decoded.lock().expect("decoded"),
+            shown.lock().expect("shown"),
+        );
+        assert_eq!(decoded.len(), 41);
+        assert_eq!(decoded[0], decoded[1]);
+        assert_eq!(shown.len(), 40);
+        assert!(shown.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
     fn decoders_accept_streams_with_unlisted_colorimetry() {
         gst::init().expect("GStreamer");
         let decoder = gst::ElementFactory::make("capsfilter")
@@ -1114,24 +1494,45 @@ mod tests {
 
     #[test]
     fn playback_pauses_only_when_the_output_runs_dry() {
+        let now = Instant::now();
         let mut state = Shared {
             buffered_percent: Some(20),
             ..Shared::default()
         };
-        assert!(state.update_filling(true));
-        assert!(state.filling, "the first fill waits for a full buffer");
-        state.buffered_percent = Some(100);
-        assert!(state.update_filling(true));
-        assert!(!state.filling);
-        state.buffered_percent = Some(9);
-        assert!(!state.update_filling(false), "decoded output remains");
-        assert!(state.update_filling(true));
-        assert!(state.filling);
-        state.buffered_percent = Some(30);
-        assert!(!state.update_filling(false));
+        assert!(state.update_filling(true, now));
+        assert!(
+            state.filling_since.is_some(),
+            "the first fill needs a buffer"
+        );
         state.buffered_percent = Some(60);
-        assert!(state.update_filling(false));
-        assert!(!state.filling);
+        assert!(state.update_filling(true, now));
+        assert!(state.filling_since.is_none());
+        state.buffered_percent = Some(9);
+        assert!(!state.update_filling(false, now), "decoded output remains");
+        assert!(state.update_filling(true, now));
+        assert!(state.filling_since.is_some());
+        state.buffered_percent = Some(30);
+        assert!(!state.update_filling(false, now));
+        state.buffered_percent = Some(60);
+        assert!(state.update_filling(false, now));
+        assert!(state.filling_since.is_none());
+    }
+
+    #[test]
+    fn a_buffer_that_never_fills_cannot_hold_back_decoded_video() {
+        let now = Instant::now();
+        let mut state = Shared {
+            buffered_percent: Some(40),
+            ..Shared::default()
+        };
+        assert!(state.update_filling(false, now));
+        assert!(!state.update_filling(false, now + LONGEST_FILL / 2));
+        assert!(
+            !state.update_filling(true, now + LONGEST_FILL),
+            "there is nothing to show yet"
+        );
+        assert!(state.update_filling(false, now + LONGEST_FILL));
+        assert!(state.filling_since.is_none());
     }
 
     #[test]
@@ -1194,14 +1595,14 @@ mod tests {
     #[test]
     fn an_unreported_buffer_is_not_a_full_one() {
         let mut state = Shared::default();
-        assert!(!state.update_filling(true));
+        assert!(!state.update_filling(true, Instant::now()));
         assert!(!state.started);
-        state.buffered_percent = Some(60);
-        assert!(state.update_filling(true));
-        assert!(state.filling, "the first fill still waits for 100%");
+        state.buffered_percent = Some(40);
+        assert!(state.update_filling(true, Instant::now()));
+        assert!(state.filling_since.is_some(), "the first fill still waits");
         state.buffered_percent = Some(100);
-        assert!(state.update_filling(false));
-        assert!(!state.filling);
+        assert!(state.update_filling(false, Instant::now()));
+        assert!(state.filling_since.is_none());
     }
 
     #[test]

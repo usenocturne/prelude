@@ -41,6 +41,8 @@ use gstreamer_video::{VideoFrameExt, VideoFrameRef, VideoInfo};
 mod output_equalizer;
 #[path = "pcm_input.rs"]
 mod pcm_input;
+#[path = "ts_continuity.rs"]
+mod ts_continuity;
 #[path = "url_player.rs"]
 mod url_player;
 use output_equalizer::OutputEqualizer;

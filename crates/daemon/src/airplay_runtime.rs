@@ -1463,6 +1463,13 @@ fn run_control_connection<S: MfiSigner, W: Read + Write>(
                     "AirPlay receiver rejected a request"
                 );
             }
+            if request.method == "TEARDOWN" {
+                info!(
+                    streams = %prelude_net::describe_stream_request(&request.body),
+                    remaining = receiver.active_streams().len(),
+                    "the iPhone closed CarPlay streams"
+                );
+            }
             tracing::debug!(
                 method = %request.method,
                 path = %request.target.split('?').next().unwrap_or("[invalid]"),

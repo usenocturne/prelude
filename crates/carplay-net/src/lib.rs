@@ -39,7 +39,7 @@ pub use plist_codec::PlistLimits;
 pub use receiver::{
     AirPlayReceiver, AudioFeedbackAnchor, AudioFeedbackStream, ControlTransport, FlushPoint,
     InfoPayload, ParameterPacket, ReceiverConfig, ReceiverEncryptionKeys, ReceiverEvent,
-    ReceiverLimits, ReceiverOutput, ReceiverState,
+    ReceiverLimits, ReceiverOutput, ReceiverState, describe_stream_request,
 };
 pub use rtsp::{
     EventChannelCodec, EventChannelMessage, HeaderMap, RtspCodec, RtspLimits, RtspRequest,
