@@ -305,7 +305,7 @@ We kindly ask that any modifications or distributions made outside of direct for
 
 ---
 
-> © 2026 Vanta Labs.
+> © 2027 Vanta Labs.
 
 > "Spotify" and "Car Thing" are trademarks of Spotify AB. "Apple" and "CarPlay" are trademarks of Apple Inc. "Android" and "Android Auto are trademarks of Google LLC. This software is not affiliated with or endorsed by Spotify AB, Apple Inc., or Google LLC.  
 
